@@ -4,7 +4,7 @@ use sysinfo::System;
 
 #[cfg(not(target_os = "macos"))]
 fn system_memory() -> Result<(usize, usize)> {
-    let mut sys = System::new();
+    let mut sys = System::new().map_err(candle_core::Error::wrap)?;
     sys.refresh_memory();
     Ok((
         usize::try_from(sys.total_memory())?,
