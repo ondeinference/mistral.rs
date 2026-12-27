@@ -1,6 +1,6 @@
 use candle_core::Device;
 use image::{ColorType, DynamicImage};
-use mistralrs_vision::{ApplyTransforms, InterpolateResize, Normalize, ToTensor, Transforms};
+use onde_mistralrs_vision::{ApplyTransforms, InterpolateResize, Normalize, ToTensor, Transforms};
 
 #[test]
 fn normalize() {

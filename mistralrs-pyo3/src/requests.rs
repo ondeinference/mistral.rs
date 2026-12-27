@@ -6,7 +6,7 @@ use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     pyclass, pymethods,
     types::{PyAnyMethods, PyList, PyString},
-    Bound, Py, PyAny, PyErr, PyRef, PyResult, Python,
+    Bound, Py, PyAny, PyRef, PyResult, Python,
 };
 
 use crate::code_execution::{parse_agent_permission, parse_permission, ShellSkillMount};
@@ -290,26 +290,23 @@ fn convert_token(value: i64) -> PyResult<u32> {
     }
 }
 
+pub(crate) type PythonContentPart = HashMap<String, Either<String, HashMap<String, String>>>;
+pub(crate) type PythonChatMessage = HashMap<String, Either<String, Vec<PythonContentPart>>>;
+pub(crate) type PythonChatMessages = Either<Vec<PythonChatMessage>, String>;
+
 #[pyclass]
 #[derive(Debug)]
 /// An OpenAI API compatible chat completion request.
 pub struct ChatCompletionRequest {
-    #[allow(clippy::type_complexity)]
-    pub(crate) messages: Either<
-        Vec<
-            HashMap<
-                String,
-                Either<String, Vec<HashMap<String, Either<String, HashMap<String, String>>>>>,
-            >,
-        >,
-        String,
-    >,
+    pub(crate) audio_output: Option<mistralrs_core::ChatAudioRequest>,
+    pub(crate) messages: PythonChatMessages,
     pub(crate) _model: String,
     pub(crate) adapter: Option<AdapterSelection>,
     pub(crate) logit_bias: Option<HashMap<u32, f32>>,
     pub(crate) logprobs: bool,
     pub(crate) top_logprobs: Option<usize>,
     pub(crate) max_tokens: Option<usize>,
+    pub(crate) reasoning_max_tokens: Option<usize>,
     pub(crate) n_choices: usize,
     pub(crate) presence_penalty: Option<f32>,
     pub(crate) frequency_penalty: Option<f32>,
@@ -399,6 +396,9 @@ impl ChatCompletionRequest {
         ignore_eos=false,
         *,
         adapter=None,
+        modalities=None,
+        audio=None,
+        reasoning_max_tokens=None,
     ))]
     fn new(
         messages: Py<PyAny>,
@@ -442,51 +442,15 @@ impl ChatCompletionRequest {
         input_files: Option<Vec<crate::files::InputFile>>,
         ignore_eos: bool,
         adapter: Option<Py<PyAny>>,
+        modalities: Option<Vec<String>>,
+        audio: Option<HashMap<String, String>>,
+        reasoning_max_tokens: Option<usize>,
     ) -> PyResult<Self> {
-        let messages = Python::with_gil(|py| {
+        let messages = Python::with_gil(|py| -> PyResult<PythonChatMessages> {
             if let Ok(messages) = messages.bind(py).downcast_exact::<PyList>() {
-                let mut messages_vec = Vec::new();
-                for message in messages {
-                    messages_vec.push(message.extract::<HashMap<
-                        String,
-                        Either<
-                            String,
-                            Vec<HashMap<String, Either<String, HashMap<String, String>>>>,
-                        >,
-                    >>()?);
-                }
-                Ok::<
-                    Either<
-                        Vec<
-                            HashMap<
-                                String,
-                                Either<
-                                    String,
-                                    Vec<HashMap<String, Either<String, HashMap<String, String>>>>,
-                                >,
-                            >,
-                        >,
-                        String,
-                    >,
-                    PyErr,
-                >(Either::Left(messages_vec))
+                Ok(Either::Left(messages.extract::<Vec<PythonChatMessage>>()?))
             } else if let Ok(messages) = messages.bind(py).downcast_exact::<PyString>() {
-                let prompt = messages.extract::<String>()?;
-                Ok::<
-                    Either<
-                        Vec<
-                            HashMap<
-                                String,
-                                Either<
-                                    String,
-                                    Vec<HashMap<String, Either<String, HashMap<String, String>>>>,
-                                >,
-                            >,
-                        >,
-                        String,
-                    >,
-                    PyErr,
-                >(Either::Right(prompt))
+                Ok(Either::Right(messages.extract::<String>()?))
             } else {
                 Err(PyTypeError::new_err("Expected a string or list of dicts."))
             }
@@ -497,16 +461,32 @@ impl ChatCompletionRequest {
         let reasoning_effort = parse_reasoning_effort(reasoning_effort.as_deref())
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         mistralrs_core::resolve_reasoning_controls(enable_thinking, reasoning_effort)
+            .and_then(|controls| controls.validate_budget(reasoning_max_tokens))
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+        let audio = audio
+            .map(|audio| {
+                serde_json::from_value::<mistralrs_core::ChatAudioConfig>(serde_json::json!(audio))
+            })
+            .transpose()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let audio_output = mistralrs_core::ChatAudioRequest::from_modalities(
+            modalities.as_deref(),
+            audio.as_ref(),
+            stream.unwrap_or(false),
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
 
         Ok(Self {
             messages,
+            audio_output,
             _model: model,
             adapter: parse_adapter_selection(adapter)?,
             logit_bias,
             logprobs,
             top_logprobs,
             max_tokens,
+            reasoning_max_tokens,
             n_choices,
             presence_penalty,
             frequency_penalty,
@@ -597,7 +577,8 @@ mod tests {
         assert!(chat.starts_with("(messages, model, logprobs=False"));
         assert!(chat.contains("reasoning_effort=None"));
         assert!(chat.contains("ignore_eos=False"));
-        assert!(chat.ends_with("*, adapter=None)"));
+        assert!(chat
+            .ends_with("*, adapter=None, modalities=None, audio=None, reasoning_max_tokens=None)"));
     }
 
     #[test]
@@ -605,6 +586,7 @@ mod tests {
         let cases = [
             ("off", ReasoningEffort::Off),
             ("none", ReasoningEffort::Off),
+            ("minimal", ReasoningEffort::Minimal),
             ("low", ReasoningEffort::Low),
             ("medium", ReasoningEffort::Medium),
             ("high", ReasoningEffort::High),

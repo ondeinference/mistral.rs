@@ -3,8 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::pipeline::hf::HubRepo;
 use candle_core::{DType, Device};
-use hf_hub::{api::sync::ApiRepo, Repo, RepoType};
 
 use crate::{
     paged_attention::PagedAttentionConfig,
@@ -152,7 +152,7 @@ pub fn reserve_external_mtp_memory_with_runtime(
     dtype: &dyn TryIntoDType,
     device: &Device,
 ) -> anyhow::Result<Option<PagedAttentionConfig>> {
-    #[cfg(not(all(feature = "cuda", feature = "flash-attn", target_family = "unix")))]
+    #[cfg(not(cuda_flash_attn))]
     let _ = runtime;
     let Some(cache_config) = cache_config else {
         return Ok(None);
@@ -194,7 +194,7 @@ pub fn reserve_external_mtp_memory_with_runtime(
         cache_config.recurrent_checkpoint_lanes_auto = mtp_config.n_predict.is_none();
     }
     let bytes = mtp_config.external_weight_size_in_bytes(dtype)?;
-    #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
+    #[cfg(cuda_flash_attn)]
     let bytes = if device.is_cuda() {
         if let Some(serving_capacity) = cache_config.serving_capacity {
             let sequence_capacity = serving_capacity
@@ -220,13 +220,9 @@ pub fn reserve_external_mtp_memory_with_runtime(
     ))
 }
 
-fn build_hf_api(id: &str, revision: &str) -> candle_core::Result<ApiRepo> {
+fn build_hf_api(id: &str, revision: &str) -> candle_core::Result<HubRepo> {
     let api = build_api(&TokenSource::CacheToken, true).map_err(candle_core::Error::msg)?;
-    Ok(api.repo(Repo::with_revision(
-        id.to_string(),
-        RepoType::Model,
-        revision.to_string(),
-    )))
+    Ok(api.repo(id.to_string(), revision.to_string()))
 }
 
 fn resolve_hf_mtp_path(id: &str) -> candle_core::Result<PathBuf> {
@@ -250,7 +246,7 @@ fn resolve_hf_mtp_path(id: &str) -> candle_core::Result<PathBuf> {
         get_file(&api, model_id, &file, revision).map_err(candle_core::Error::msg)?;
     }
 
-    try_get_file(&api, model_id, "generation_config.json", revision)
+    try_get_file(&api, model_id, "generation_config.json")
         .map_err(|err| candle_core::Error::Msg(err.to_string()))?;
 
     config_path.parent().map(Path::to_path_buf).ok_or_else(|| {

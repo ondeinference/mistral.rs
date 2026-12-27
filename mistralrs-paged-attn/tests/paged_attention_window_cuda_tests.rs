@@ -1,7 +1,7 @@
 #![cfg(all(feature = "cuda", target_family = "unix"))]
 
 use candle_core::{DType, Device, Result, Tensor};
-use mistralrs_paged_attn::paged_attention_with_window;
+use onde_mistralrs_paged_attn::paged_attention_with_window;
 
 const KV_HEADS: usize = 4;
 const HEAD_DIM: usize = 64;

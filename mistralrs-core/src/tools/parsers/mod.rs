@@ -10,6 +10,7 @@ mod gemma4;
 mod gemma4_strict;
 pub(crate) mod harmony;
 mod hunyuan;
+pub(crate) mod inkling;
 mod liquid;
 mod llama;
 mod mistral_nemo;
@@ -20,9 +21,11 @@ use llguidance::api::TopLevelGrammar;
 
 use crate::Tool;
 
-const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
+const TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     "<tool_call>",
     "</tool_call>",
+    "</function>",
+    "</parameter>",
     "<arg_key>",
     "</arg_key>",
     "<arg_value>",
@@ -34,6 +37,10 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     "<|message|>",
     "<|eom|>",
     "<|start|>",
+    inkling::MESSAGE_START,
+    inkling::MESSAGE_END,
+    inkling::TURN_END,
+    inkling::TOOL_CALL_START,
 ];
 
 /// Identifies the detected tool call format so that the correct grammar
@@ -60,6 +67,8 @@ pub enum ToolCallFormat {
     Gemma4,
     /// Harmony commentary channel tool call with `to=...` recipient.
     Harmony,
+    /// `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"...","args":{...}}<|end_message|>`
+    Inkling,
 }
 
 /// A parser that can detect and extract tool calls from model output.
@@ -106,6 +115,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
     std::sync::LazyLock::new(|| {
         vec![
             Box::new(atem::AtemParser),
+            Box::new(inkling::InklingParser),
             Box::new(gemma4::Gemma4Parser),
             Box::new(liquid::LiquidParser),
             Box::new(llama::LlamaParser),
@@ -172,10 +182,7 @@ pub fn build_required_tool_call_grammar(
     qwen::QwenParser.required_tool_call_grammar(tools)
 }
 
-pub fn specialize_required_tool_call_grammar(
-    grammar: &mut TopLevelGrammar,
-    tok_trie: &toktrie::TokTrie,
-) {
+pub fn specialize_tool_call_grammar(grammar: &mut TopLevelGrammar, tok_trie: &toktrie::TokTrie) {
     let Some(lark) = grammar
         .grammars
         .first_mut()
@@ -184,7 +191,7 @@ pub fn specialize_required_tool_call_grammar(
         return;
     };
 
-    for token in REQUIRED_TOOL_CALL_CONTROL_TOKENS {
+    for token in TOOL_CALL_CONTROL_TOKENS {
         if tok_trie.get_special_token(token).is_some() {
             *lark = lark.replace(&format!(r#""{token}""#), token);
         }
@@ -222,9 +229,7 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
             strip_delimited_segments(message, "<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>")
         }
         ToolCallFormat::MistralNemo => strip_from_first(message, "[TOOL_CALLS]"),
-        ToolCallFormat::Hunyuan => {
-            strip_delimited_segments(message, "<tool_calls>", "</tool_calls>")
-        }
+        ToolCallFormat::Hunyuan => strip_hunyuan_segments(message),
         ToolCallFormat::Llama => strip_from_first(message, "<|python_tag|>"),
         ToolCallFormat::Liquid => {
             strip_delimited_segments(message, "<|tool_call_start|>", "<|tool_call_end|>")
@@ -232,6 +237,7 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         ToolCallFormat::Atem => {
             strip_delimited_segments(message, "<atem:function_calls>", "</atem:function_calls>")
         }
+        ToolCallFormat::Inkling => inkling::strip_tool_calls(message),
         ToolCallFormat::Harmony => message.to_string(),
     }
 }
@@ -240,6 +246,23 @@ fn strip_from_first(message: &str, start: &str) -> String {
     message
         .find(start)
         .map_or_else(|| message.to_string(), |pos| message[..pos].to_string())
+}
+
+/// Like `strip_delimited_segments`, but locates the closing tag with `hunyuan::locate_call` so a
+/// tag inside a string argument doesn't end the segment early.
+fn strip_hunyuan_segments(message: &str) -> String {
+    let mut rest = message;
+    let mut out = String::new();
+    while let Some(start_pos) = rest.find(hunyuan::START) {
+        out.push_str(&rest[..start_pos]);
+        let after_start = &rest[start_pos + hunyuan::START.len()..];
+        match hunyuan::locate_call(after_start) {
+            Some((_, end_of_tag)) => rest = &after_start[end_of_tag..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn strip_delimited_segments(message: &str, start: &str, end: &str) -> String {

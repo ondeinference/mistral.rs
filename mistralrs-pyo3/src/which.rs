@@ -119,6 +119,9 @@ pub enum MultimodalArchitecture {
     LLaVA,
     Lfm2Vl,
     Lfm3Vl,
+    Lfm3Audio,
+    Lfm3Omni,
+    Lfm3D1,
     VLlama,
     Qwen2VL,
     Idefics3,
@@ -138,6 +141,7 @@ pub enum MultimodalArchitecture {
     Gemma4,
     MuseGlimmer,
     DiffusionGemma,
+    Inkling2,
 }
 
 impl From<MultimodalArchitecture> for MultimodalLoaderType {
@@ -149,6 +153,9 @@ impl From<MultimodalArchitecture> for MultimodalLoaderType {
             MultimodalArchitecture::LLaVA => MultimodalLoaderType::LLaVA,
             MultimodalArchitecture::Lfm2Vl => MultimodalLoaderType::Lfm2Vl,
             MultimodalArchitecture::Lfm3Vl => MultimodalLoaderType::Lfm3Vl,
+            MultimodalArchitecture::Lfm3Audio => MultimodalLoaderType::Lfm3Audio,
+            MultimodalArchitecture::Lfm3Omni => MultimodalLoaderType::Lfm3Omni,
+            MultimodalArchitecture::Lfm3D1 => MultimodalLoaderType::Lfm3D1,
             MultimodalArchitecture::VLlama => MultimodalLoaderType::VLlama,
             MultimodalArchitecture::Qwen2VL => MultimodalLoaderType::Qwen2VL,
             MultimodalArchitecture::Idefics3 => MultimodalLoaderType::Idefics3,
@@ -168,6 +175,7 @@ impl From<MultimodalArchitecture> for MultimodalLoaderType {
             MultimodalArchitecture::Gemma4 => MultimodalLoaderType::Gemma4,
             MultimodalArchitecture::MuseGlimmer => MultimodalLoaderType::MuseGlimmer,
             MultimodalArchitecture::DiffusionGemma => MultimodalLoaderType::DiffusionGemma,
+            MultimodalArchitecture::Inkling2 => MultimodalLoaderType::Inkling2,
         }
     }
 }

@@ -4,7 +4,7 @@ use candle_core::{
     quantized::{GgmlDType, QTensor},
     DType, Device, Result, Storage, Tensor,
 };
-use mistralrs_quant::{
+use onde_mistralrs_quant::{
     grouped_moe_mmq, grouped_moe_mmq_from_glu_packed, grouped_moe_mmq_from_glu_sorted_pair,
     grouped_moe_mmq_pair_packed, moe_dispatch_build, GluActivationType,
 };

@@ -57,6 +57,8 @@ const DEEPSEEK_V3_REGEXES: &[&str] = &[
     "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
 ];
 const GPT4O_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+// tokenizer.json's own split; llama.cpp approximates it with the gpt-4o one
+const INKLING2_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const TEKKEN_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const GGML_TOKEN_TYPE_NORMAL: i32 = 1;
 const GGML_TOKEN_TYPE_USER_DEFINED: i32 = 4;
@@ -404,6 +406,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: false,
         },
+        "inkling2" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Gpt4O,
+            regexes: &[INKLING2_REGEX],
+            ignore_merges: true,
+            normalize_nfc: false,
+        },
         "tekken" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Tekken,
             regexes: &[TEKKEN_REGEX],
@@ -748,9 +756,9 @@ mod tests {
         gemma4_tokenizer, validate_external_gguf_tokenizer, BpePreTokenizerKind, PropsGGUF,
         SENTENCEPIECE_UNDERLINE,
     };
+    use crate::{pipeline::hf::build_api, TokenSource};
     use anyhow::Result;
     use candle_core::quantized::gguf_file::Value;
-    use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
     use std::collections::HashMap;
     use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, Tokenizer};
 
@@ -767,24 +775,16 @@ mod tests {
     fn get_gguf_tokenizer(tokenizer: TokenizerType) -> Result<Tokenizer> {
         match tokenizer {
             TokenizerType::Llama => {
-                let api = ApiBuilder::new().with_progress(true).build().unwrap();
-                let api = api.repo(Repo::with_revision(
-                    "EricB/mistralrs_tests".to_string(),
-                    RepoType::Model,
-                    "main".to_string(),
-                ));
+                let api = build_api(&TokenSource::CacheToken, true).unwrap();
+                let api = api.repo("EricB/mistralrs_tests".to_string(), "main".to_string());
 
                 let filename = api.get("llama_gguf_tokenizer.json").unwrap();
                 let tokenizer = Tokenizer::from_file(filename).expect("Valid tokenizer");
                 Ok(tokenizer)
             }
             TokenizerType::Gpt2 => {
-                let api = ApiBuilder::new().with_progress(true).build().unwrap();
-                let api = api.repo(Repo::with_revision(
-                    "EricB/mistralrs_tests".to_string(),
-                    RepoType::Model,
-                    "main".to_string(),
-                ));
+                let api = build_api(&TokenSource::CacheToken, true).unwrap();
+                let api = api.repo("EricB/mistralrs_tests".to_string(), "main".to_string());
 
                 let filename = api.get("gpt2_gguf_tokenizer.json").unwrap();
                 let tokenizer = Tokenizer::from_file(filename).expect("Valid tokenizer");
@@ -797,23 +797,15 @@ mod tests {
     fn get_hf_tokenizer(tokenizer: TokenizerType) -> Result<Tokenizer> {
         match tokenizer {
             TokenizerType::Llama => {
-                let api = ApiBuilder::new().with_progress(true).build().unwrap();
-                let api = api.repo(Repo::with_revision(
-                    "EricB/mistralrs_tests".to_string(),
-                    RepoType::Model,
-                    "main".to_string(),
-                ));
+                let api = build_api(&TokenSource::CacheToken, true).unwrap();
+                let api = api.repo("EricB/mistralrs_tests".to_string(), "main".to_string());
 
                 let tokenizer_filename = api.get("tokenizer.json").unwrap();
                 Ok(Tokenizer::from_file(tokenizer_filename).unwrap())
             }
             TokenizerType::Gpt2 => {
-                let api = ApiBuilder::new().with_progress(true).build().unwrap();
-                let api = api.repo(Repo::with_revision(
-                    "EricB/mistralrs_tests".to_string(),
-                    RepoType::Model,
-                    "main".to_string(),
-                ));
+                let api = build_api(&TokenSource::CacheToken, true).unwrap();
+                let api = api.repo("EricB/mistralrs_tests".to_string(), "main".to_string());
 
                 let tokenizer_filename = api.get("tokenizer_gpt2.json").unwrap();
                 Ok(Tokenizer::from_file(tokenizer_filename).unwrap())
@@ -1197,6 +1189,7 @@ mod tests {
             ),
             ("hunyuan", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("gpt-4o", BpePreTokenizerKind::Gpt4O, false, false, 1),
+            ("inkling2", BpePreTokenizerKind::Gpt4O, true, false, 1),
             ("tekken", BpePreTokenizerKind::Tekken, true, false, 1),
         ];
 

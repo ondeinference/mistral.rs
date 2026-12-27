@@ -28,7 +28,7 @@ fn run_case(
     topk: usize,
     ids: Vec<u32>,
     weights: Vec<f32>,
-    act: mistralrs_quant::moe::cuda::GatedAct,
+    act: onde_mistralrs_quant::moe::cuda::GatedAct,
     tol: f32,
 ) -> Result<()> {
     let device = Device::new_cuda(0)?;
@@ -60,8 +60,10 @@ fn run_case(
                 }
                 let w = weights[t * topk + k];
                 let act_fn = match act {
-                    mistralrs_quant::moe::cuda::GatedAct::GeluTanh => gelu_tanh as fn(f32) -> f32,
-                    mistralrs_quant::moe::cuda::GatedAct::Silu => silu as fn(f32) -> f32,
+                    onde_mistralrs_quant::moe::cuda::GatedAct::GeluTanh => {
+                        gelu_tanh as fn(f32) -> f32
+                    }
+                    onde_mistralrs_quant::moe::cuda::GatedAct::Silu => silu as fn(f32) -> f32,
                 };
                 let act: Vec<f32> = (0..inter)
                     .map(|i| act_fn(pre[t][i]) * pre[t][inter + i])
@@ -88,7 +90,7 @@ fn run_case(
     let ids_t = Tensor::from_vec(ids.clone(), (num_tokens, topk), &device)?;
     let w_t = Tensor::from_vec(weights.clone(), (num_tokens, topk), &device)?;
 
-    let got = mistralrs_quant::moe::cutlass::cutlass_fused_moe(
+    let got = onde_mistralrs_quant::moe::cutlass::cutlass_fused_moe(
         &xs,
         &gu,
         &dn,
@@ -145,7 +147,7 @@ fn cutlass_moe_imbalanced_routing() -> Result<()> {
         topk,
         ids,
         weights,
-        mistralrs_quant::moe::cuda::GatedAct::GeluTanh,
+        onde_mistralrs_quant::moe::cuda::GatedAct::GeluTanh,
         0.1,
     )
 }
@@ -174,7 +176,7 @@ fn cutlass_moe_silu_imbalanced_routing() -> Result<()> {
         topk,
         ids,
         weights,
-        mistralrs_quant::moe::cuda::GatedAct::Silu,
+        onde_mistralrs_quant::moe::cuda::GatedAct::Silu,
         0.1,
     )
 }
@@ -199,7 +201,7 @@ fn cutlass_moe_tiny_batch_many_empty_experts() -> Result<()> {
         topk,
         ids,
         weights,
-        mistralrs_quant::moe::cuda::GatedAct::GeluTanh,
+        onde_mistralrs_quant::moe::cuda::GatedAct::GeluTanh,
         0.1,
     )
 }
@@ -224,7 +226,7 @@ fn cutlass_moe_large_avg_tokens() -> Result<()> {
         topk,
         ids,
         weights,
-        mistralrs_quant::moe::cuda::GatedAct::GeluTanh,
+        onde_mistralrs_quant::moe::cuda::GatedAct::GeluTanh,
         0.1,
     )
 }

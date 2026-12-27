@@ -44,6 +44,7 @@ use crate::{
     handler_core::{
         create_response_channel, openai_error_from_error, openai_error_response,
         send_request_with_model, ApiError, ApiErrorKind, ModelErrorMessage,
+        CONTEXT_LENGTH_EXCEEDED_CODE,
     },
     lora_adapters::resolve_lora_adapter_model,
     openai::{
@@ -55,7 +56,7 @@ use crate::{
         enums::{ItemStatus, ResponseStatus},
         events::StreamingState,
         items::{InputItem, MessageContentParam, OutputItem, ShellCallOutputPart},
-        resource::{InputTokensDetails, ResponseError, ResponseResource, ResponseUsage},
+        resource::{ResponseError, ResponseResource, ResponseUsage},
     },
     skills::SkillStore,
     streaming::{get_keep_alive_interval, observe_response, DoneState, StreamOutcomeHandle},
@@ -188,17 +189,6 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                                 }
                                 NormalizedInputContent::Audio { data, format } => {
                                     has_non_text_content = true;
-                                    // Convert audio to data URL format
-                                    let mime_type = match format.as_str() {
-                                        "wav" => "audio/wav",
-                                        "mp3" => "audio/mpeg",
-                                        "flac" => "audio/flac",
-                                        "ogg" => "audio/ogg",
-                                        _ => "audio/wav", // Default to wav
-                                    };
-                                    let audio_url = format!("data:{};base64,{}", mime_type, data);
-                                    // Audio is represented as a special content part
-                                    // Note: Not all models support audio input
                                     let mut audio_part = std::collections::HashMap::new();
                                     audio_part.insert(
                                         "type".to_string(),
@@ -216,11 +206,6 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                                         )),
                                     );
                                     content_parts.push(audio_part);
-                                    // Also add as text reference for models that don't support audio
-                                    content_parts.push(MessageContent::text_part(format!(
-                                        "[Audio content: {}]",
-                                        audio_url
-                                    )));
                                 }
                                 NormalizedInputContent::File {
                                     file_id,
@@ -256,6 +241,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                 };
 
                 messages.push(Message {
+                    audio: None,
                     content,
                     role: msg_param.role,
                     name: msg_param.name,
@@ -280,6 +266,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                     None => name,
                 };
                 messages.push(Message {
+                    audio: None,
                     content: None,
                     role: "assistant".to_string(),
                     name: None,
@@ -296,6 +283,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
             TaggedInputItem::FunctionCallOutput { call_id, output } => {
                 // Convert to tool message
                 messages.push(Message {
+                    audio: None,
                     content: Some(MessageContent::from_text(output)),
                     role: "tool".to_string(),
                     name: None,
@@ -313,7 +301,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
 /// Reasoning configuration for models that support extended thinking
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct ReasoningConfig {
-    /// Effort level for reasoning (off, low, medium, high, xhigh). "none" aliases "off".
+    /// Effort level for reasoning (off, low, medium, high, xhigh). "none" aliases "off"; Inkling 2 also takes "minimal".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<crate::responses_types::enums::ReasoningEffort>,
     /// Accepted for compatibility; currently does not change the response.
@@ -596,6 +584,10 @@ pub struct OpenResponsesCreateRequest {
     /// Configuration for reasoning/thinking behavior
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningConfig>,
+
+    /// Maximum reasoning tokens before generation switches to the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_max_tokens: Option<usize>,
 
     // ===== Output Format =====
     /// Text output configuration
@@ -1193,6 +1185,7 @@ impl futures::Stream for OpenResponsesStreamer {
                         // Add assistant's response
                         if !self.accumulated_text.is_empty() {
                             history.push(Message {
+                                audio: None,
                                 content: Some(MessageContent::from_text(
                                     self.accumulated_text.clone(),
                                 )),
@@ -1268,8 +1261,21 @@ impl futures::Stream for OpenResponsesStreamer {
                             e.as_ref(),
                             ApiErrorKind::InvalidRequest,
                         );
-                        let event = stream_error_from_api_error(seq, error);
                         self.done_state = DoneState::SendingDone;
+                        // Codex only treats a failed response, not a stream `error`, as context overflow.
+                        if error.code.as_deref() == Some(CONTEXT_LENGTH_EXCEEDED_CODE) {
+                            let mut response = self.build_current_response(ResponseStatus::Failed);
+                            response.error = Some(response_error_from_api_error(error));
+                            let event = OpenResponsesStreamEvent::ResponseFailed {
+                                sequence_number: seq,
+                                response,
+                            };
+                            self.events.push(event.clone());
+                            return Poll::Ready(Some(
+                                Event::default().event("response.failed").json_data(event),
+                            ));
+                        }
+                        let event = stream_error_from_api_error(seq, error);
                         self.events.push(event.clone());
                         Poll::Ready(Some(Event::default().event("error").json_data(event)))
                     }
@@ -1481,17 +1487,7 @@ impl futures::Stream for OpenResponsesStreamer {
 
                             // Add usage from chunk if available
                             if let Some(usage) = &chat_chunk.usage {
-                                let mut resp_usage = ResponseUsage::new(
-                                    usage.prompt_tokens,
-                                    usage.completion_tokens,
-                                );
-                                if let Some(details) = &usage.prompt_tokens_details {
-                                    resp_usage.input_tokens_details = Some(InputTokensDetails {
-                                        cached_tokens: Some(details.cached_tokens),
-                                        ..Default::default()
-                                    });
-                                }
-                                response.usage = Some(resp_usage);
+                                response.usage = Some(ResponseUsage::from(usage));
                             }
 
                             events_to_emit.push(OpenResponsesStreamEvent::ResponseCompleted {
@@ -1798,17 +1794,7 @@ fn chat_response_to_response_resource(
     } else {
         Some(reasoning_parts.join(""))
     };
-    let mut resp_usage = ResponseUsage::new(
-        chat_resp.usage.prompt_tokens,
-        chat_resp.usage.completion_tokens,
-    );
-    if let Some(details) = &chat_resp.usage.prompt_tokens_details {
-        resp_usage.input_tokens_details = Some(InputTokensDetails {
-            cached_tokens: Some(details.cached_tokens),
-            ..Default::default()
-        });
-    }
-    resource.usage = Some(resp_usage);
+    resource.usage = Some(ResponseUsage::from(&chat_resp.usage));
     resource.metadata = metadata;
     resource.completed_at = Some(
         SystemTime::now()
@@ -1915,6 +1901,7 @@ async fn parse_openresponses_request(
         Either::Left(msgs) => final_messages.extend(msgs),
         Either::Right(prompt) => {
             final_messages.push(Message {
+                audio: None,
                 content: Some(MessageContent::from_text(prompt)),
                 role: "user".to_string(),
                 name: None,
@@ -1929,6 +1916,7 @@ async fn parse_openresponses_request(
         final_messages.insert(
             0,
             Message {
+                audio: None,
                 content: Some(MessageContent::from_text(instructions)),
                 role: SYSTEM_ROLE.to_string(),
                 name: None,
@@ -1974,6 +1962,8 @@ async fn parse_openresponses_request(
 
     // Convert to ChatCompletionRequest
     let chat_request = ChatCompletionRequest {
+        modalities: None,
+        audio: None,
         messages: Either::Left(final_messages.clone()),
         model: oairequest.model,
         adapter: oairequest.adapter,
@@ -2009,6 +1999,7 @@ async fn parse_openresponses_request(
         dry_allowed_length: oairequest.dry_allowed_length,
         dry_sequence_breakers: oairequest.dry_sequence_breakers,
         enable_thinking,
+        reasoning_max_tokens: oairequest.reasoning_max_tokens,
         truncate_sequence,
         reasoning_effort,
         chat_template_kwargs: None,
@@ -2184,6 +2175,7 @@ pub async fn create_response(
                             for choice in &chat_resp.choices {
                                 if let Some(content) = &choice.message.content {
                                     history.push(Message {
+                                        audio: None,
                                         content: Some(MessageContent::from_text(content.clone())),
                                         role: choice.message.role.clone(),
                                         name: None,
@@ -2302,6 +2294,7 @@ pub async fn create_response(
                         for choice in &chat_resp.choices {
                             if let Some(content) = &choice.message.content {
                                 history.push(Message {
+                                    audio: None,
                                     content: Some(MessageContent::from_text(content.clone())),
                                     role: choice.message.role.clone(),
                                     name: None,
@@ -2684,7 +2677,7 @@ mod tests {
 
     #[test]
     fn response_resource_preserves_the_request_facing_model() {
-        let chat_response = ChatCompletionResponse {
+        let mut chat_response = ChatCompletionResponse {
             id: "chatcmpl_test".to_string(),
             choices: Vec::new(),
             created: 1,
@@ -2692,10 +2685,15 @@ mod tests {
             system_fingerprint: "local".to_string(),
             object: "chat.completion".to_string(),
             usage: mistralrs_core::Usage {
-                completion_tokens: 0,
-                prompt_tokens: 0,
-                total_tokens: 0,
-                prompt_tokens_details: None,
+                completion_tokens: 8,
+                prompt_tokens: 12,
+                total_tokens: 20,
+                prompt_tokens_details: Some(mistralrs_core::PromptTokensDetails {
+                    cached_tokens: 8,
+                }),
+                completion_tokens_details: Some(mistralrs_core::CompletionTokensDetails {
+                    reasoning_tokens: 3,
+                }),
                 avg_tok_per_sec: 0.0,
                 avg_prompt_tok_per_sec: 0.0,
                 avg_compl_tok_per_sec: 0.0,
@@ -2721,5 +2719,24 @@ mod tests {
 
         assert_eq!(response.model, "base-model::production");
         assert_eq!(response.adapter_generation.as_deref(), Some("generation"));
+        let usage = response.usage.unwrap();
+        assert_eq!(usage.input_tokens, 12);
+        assert_eq!(usage.input_tokens_details.unwrap().cached_tokens, Some(8));
+        assert_eq!(usage.output_tokens, 8);
+        assert_eq!(usage.total_tokens, 20);
+        assert_eq!(
+            usage.output_tokens_details.unwrap().reasoning_tokens,
+            Some(3)
+        );
+
+        chat_response.usage.completion_tokens_details =
+            Some(mistralrs_core::CompletionTokensDetails {
+                reasoning_tokens: 0,
+            });
+        let usage = serde_json::to_value(ResponseUsage::from(&chat_response.usage)).unwrap();
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 0);
+        chat_response.usage.completion_tokens_details = None;
+        let usage = serde_json::to_value(ResponseUsage::from(&chat_response.usage)).unwrap();
+        assert!(usage.get("output_tokens_details").is_none());
     }
 }

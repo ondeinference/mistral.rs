@@ -272,9 +272,11 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
                 }
                 logger.set_num_running(self.running.len());
                 logger.set_num_waiting(self.waiting.len());
+                let (prompt, completion): (Vec<_>, Vec<_>) =
+                    self.running.iter_mut().partition(|seq| seq.is_prompt());
                 return DefaultSchedulerOutput {
-                    prompt: vec![].into(),
-                    completion: self.running.iter_mut().collect::<Vec<_>>().into(),
+                    prompt: prompt.into(),
+                    completion: completion.into(),
                 };
             }
             _ => {}
@@ -446,40 +448,39 @@ mod tests {
         )
         .unwrap();
         let group = Arc::new(TokioMutex::new(SequenceGroup::new(1, false, true, None)));
-        let seq = Sequence::new_waiting(
-            vec![TEST_TOKEN; len],
-            "prompt".to_string(),
+        let seq = Sequence::new_waiting(crate::sequence::SequenceInit {
+            tokens: vec![TEST_TOKEN; len],
+            prompt: "prompt".to_string(),
             id,
-            id as u128,
-            1,
-            tx,
+            timestamp: id as u128,
+            layers: 1,
+            responder: tx,
             sampler,
-            vec![],
-            vec![],
-            None,
-            false,
-            false,
+            stop_tokens: vec![],
+            stop_strings: vec![],
+            max_len: None,
+            return_logprobs: false,
+            is_xlora: false,
             group,
-            0,
-            0,
-            SequenceRecognizer::None,
-            None,
-            None,
+            response_index: 0,
+            creation_time: 0,
+            recognizer: SequenceRecognizer::None,
+            suffix: None,
+            prefix: None,
             input_images,
-            None,
-            None,
-            Some(8),
-            None,
-            None,
-            SeqStepType::PromptAndDecode,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![],
-            None,
-        );
+            input_audios: None,
+            input_videos: None,
+            tool_call_state: None,
+            image_gen_response_format: None,
+            sequence_stepping_type: SeqStepType::PromptAndDecode,
+            diffusion_params: None,
+            image_gen_save_file: None,
+            seq_preallocated_cache: None,
+            return_raw_logits: false,
+            ignore_eos: false,
+            eos_tokens: vec![],
+            sampling_seed: None,
+        });
         seq.set_state(SequenceState::RunningCompletion);
         seq
     }
@@ -728,6 +729,42 @@ mod tests {
             assert!(output.prompt[0].is_prompt());
             assert_eq!(output.prompt[0].token_offset(), expected_offset);
         }
+    }
+
+    #[test]
+    fn running_prompt_is_not_sent_to_decode_when_waiting_is_empty() {
+        let mut scheduler =
+            DefaultScheduler::new(DefaultSchedulerMethod::Fixed(NonZeroUsize::new(1).unwrap()));
+        let prompt = test_sequence(0, None);
+        prompt.set_state(SequenceState::RunningPrompt);
+        scheduler.add_seq(prompt);
+
+        let logger = IntervalLogger::new(TEST_LOG_INTERVAL, None);
+        let output = scheduler.schedule(&logger);
+
+        assert!(output.completion.is_empty());
+        assert_eq!(output.prompt.len(), 1);
+        assert!(output.prompt[0].is_prompt());
+    }
+
+    #[test]
+    fn running_prompt_and_decode_are_partitioned_when_waiting_is_empty() {
+        let mut scheduler =
+            DefaultScheduler::new(DefaultSchedulerMethod::Fixed(NonZeroUsize::new(2).unwrap()));
+        let prompt = test_sequence(0, None);
+        prompt.set_state(SequenceState::RunningPrompt);
+        scheduler.add_seq(prompt);
+        scheduler.add_seq(test_sequence(1, None));
+
+        let logger = IntervalLogger::new(TEST_LOG_INTERVAL, None);
+        let output = scheduler.schedule(&logger);
+
+        assert_eq!(output.prompt.len(), 1);
+        assert_eq!(output.completion.len(), 1);
+        assert_eq!(*output.prompt[0].id(), 0);
+        assert!(output.prompt[0].is_prompt());
+        assert_eq!(*output.completion[0].id(), 1);
+        assert!(output.completion[0].is_completion());
     }
 
     #[test]

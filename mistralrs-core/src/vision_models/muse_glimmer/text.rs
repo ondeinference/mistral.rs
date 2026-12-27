@@ -1,3 +1,4 @@
+use crate::attention::LayerAttention;
 use std::{collections::HashMap, sync::Arc};
 
 use candle_core::{DType, Device, Module, Result, Tensor, D};
@@ -269,34 +270,15 @@ impl Attention {
         let k = k.contiguous()?;
         let v = v.contiguous()?;
         let mut attention_output = match &self.paged_attn {
-            Some(paged_attn) => match metadata {
-                Some(((key_cache, value_cache), input_metadata)) => paged_attn.forward(
-                    &q,
-                    &k,
-                    &v,
-                    mask,
-                    Some(key_cache),
-                    Some(value_cache),
-                    input_metadata,
-                    &self.sdpa_params,
-                    Some(flash_params),
-                )?,
-                None => {
-                    let input_metadata = PagedAttentionInputMetadata::dummy(q.device())?;
-                    assert!(!matches!(mask, AttentionMask::None));
-                    paged_attn.forward(
-                        &q,
-                        &k,
-                        &v,
-                        mask,
-                        None,
-                        None,
-                        &input_metadata,
-                        &self.sdpa_params,
-                        Some(flash_params),
-                    )?
-                }
-            },
+            Some(paged_attn) => LayerAttention {
+                q: &q,
+                k: &k,
+                v: &v,
+                mask,
+                sdpa_params: &self.sdpa_params,
+                flash_params,
+            }
+            .run_paged(paged_attn, metadata)?,
             None => {
                 let (k, v) = kv_cache.append(&k, &v)?;
                 Sdpa.run_attention(
@@ -548,7 +530,9 @@ impl TextModel {
 
     pub(super) fn embed_tokens(&self, input_ids: &Tensor) -> Result<Tensor> {
         normalize_input_embeddings(
-            &self.embed_tokens.embedding_forward(input_ids, self.dtype)?,
+            &self
+                .embed_tokens
+                .embedding_forward(input_ids, self.dtype.into())?,
             self.norm.eps,
         )
     }

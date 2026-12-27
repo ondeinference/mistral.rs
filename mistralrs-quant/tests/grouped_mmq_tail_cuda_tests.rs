@@ -6,7 +6,7 @@ use candle_core::{
     DType, Device, Result, Tensor,
 };
 use half::f16;
-use mistralrs_quant::grouped_moe_mmq;
+use onde_mistralrs_quant::grouped_moe_mmq;
 
 const QUANT_TYPES: [GgmlDType; 4] = [
     GgmlDType::Q4K,

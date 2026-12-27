@@ -1,8 +1,9 @@
+use super::loaders::ModelDownload;
 use std::{
     any::Any,
     fs::{self, File},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -49,7 +50,58 @@ pub struct AnyMoePipeline {
     config: AnyMoeConfig,
 }
 
+pub(crate) fn download_expert_files(
+    source_model_id: &str,
+    model_id: &str,
+    token: &TokenSource,
+    revision: &str,
+    silent: bool,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let revision = super::hf::model_source_revision(source_model_id, revision, model_id);
+    let api = super::hf::build_api(token, !silent)?.repo(model_id, revision);
+    let model_path = Path::new(model_id);
+    super::hf::list_repo_files(&api, model_path, true, revision)?
+        .into_iter()
+        .filter(|filename| filename.ends_with(".safetensors"))
+        .map(|filename| super::hf::get_file(&api, model_path, &filename, revision))
+        .collect()
+}
+
 impl Loader for AnyMoeLoader {
+    fn download_model_from_hf(
+        &self,
+        revision: Option<String>,
+        token_source: TokenSource,
+        silent: bool,
+    ) -> anyhow::Result<ModelDownload> {
+        let mut download =
+            self.target
+                .download_model_from_hf(revision.clone(), token_source.clone(), silent)?;
+        let revision = revision.as_deref().unwrap_or("main");
+        let source_model_id = self.target.get_id();
+        for model_id in &self.model_ids {
+            download.additional_files.extend(download_expert_files(
+                &source_model_id,
+                model_id,
+                &token_source,
+                revision,
+                silent,
+            )?);
+        }
+        if !self.config.training {
+            if let Some(model_id) = self.config.gate_model_id.as_ref() {
+                download.additional_files.extend(download_expert_files(
+                    &source_model_id,
+                    model_id,
+                    &token_source,
+                    revision,
+                    silent,
+                )?);
+            }
+        }
+        Ok(download)
+    }
+
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn load_model_from_hf(
         &self,
@@ -241,6 +293,10 @@ impl PreProcessingMixin for AnyMoePipeline {
 }
 
 impl MetadataMixin for AnyMoePipeline {
+    fn supports_reasoning_budget(&self) -> bool {
+        get_mut_arcmutex!(self.target).supports_reasoning_budget()
+    }
+
     fn device(&self) -> Device {
         get_mut_arcmutex!(self.target).device()
     }
@@ -259,6 +315,9 @@ impl MetadataMixin for AnyMoePipeline {
     fn reclaim_cuda_graph_memory(&self, max_entries: usize) -> usize {
         get_mut_arcmutex!(self.target).reclaim_cuda_graph_memory(max_entries)
     }
+    fn retire_stale_adapter_cuda_graphs(&self) {
+        get_mut_arcmutex!(self.target).retire_stale_adapter_cuda_graphs()
+    }
     fn generation_defaults(&self) -> Option<crate::ModelGenerationDefaults> {
         get_mut_arcmutex!(self.target).generation_defaults()
     }
@@ -275,6 +334,10 @@ impl MetadataMixin for AnyMoePipeline {
 
 #[async_trait::async_trait]
 impl Pipeline for AnyMoePipeline {
+    fn release_generation_sequences(&self, sequence_ids: &[usize]) {
+        get_mut_arcmutex!(self.target).release_generation_sequences(sequence_ids);
+    }
+
     fn requires_uniform_prompt_batch(&self) -> bool {
         get_mut_arcmutex!(self.target).requires_uniform_prompt_batch()
     }
@@ -726,38 +789,37 @@ fn new_dummy_seq(
     images: Option<Vec<DynamicImage>>,
     eos_toks: Vec<u32>,
 ) -> Sequence {
-    Sequence::new_waiting(
+    Sequence::new_waiting(crate::sequence::SequenceInit {
         tokens,
         prompt,
-        0,
-        0,
-        1,
-        dummy_sender,
-        dummy_sampler,
-        vec![],
-        vec![],
-        None,
-        false,
-        false,
-        dummy_group,
-        0,
-        0,
-        SequenceRecognizer::None,
-        None,
-        None,
-        images,
-        None,
-        None, // input_videos
-        None, // TODO incorrect for PagedAttention
-        None,
-        None,
-        SeqStepType::PromptAndDecode,
-        None,
-        None,
-        None,
-        false,
-        false,
-        eos_toks,
-        None,
-    )
+        id: 0,
+        timestamp: 0,
+        layers: 1,
+        responder: dummy_sender,
+        sampler: dummy_sampler,
+        stop_tokens: vec![],
+        stop_strings: vec![],
+        max_len: None,
+        return_logprobs: false,
+        is_xlora: false,
+        group: dummy_group,
+        response_index: 0,
+        creation_time: 0,
+        recognizer: SequenceRecognizer::None,
+        suffix: None,
+        prefix: None,
+        input_images: images,
+        input_audios: None,
+        input_videos: None,
+        tool_call_state: None,
+        image_gen_response_format: None,
+        sequence_stepping_type: SeqStepType::PromptAndDecode,
+        diffusion_params: None,
+        image_gen_save_file: None,
+        seq_preallocated_cache: None,
+        return_raw_logits: false,
+        ignore_eos: false,
+        eos_tokens: eos_toks,
+        sampling_seed: None,
+    })
 }

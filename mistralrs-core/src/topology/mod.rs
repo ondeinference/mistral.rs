@@ -11,14 +11,14 @@ use crate::parse_isq_value;
 
 const DEVICE_PATTERN: &str = r"^(cpu|cuda\[(\d+)\]|metal\[(\d+)\])$";
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct DeserLayerTopology {
     isq: Option<String>,
     device: Option<String>,
 }
 
 #[derive(Deserialize)]
-pub struct DeserTopology(IndexMap<String, DeserLayerTopology>);
+pub struct DeserTopology(IndexMap<String, Option<DeserLayerTopology>>);
 
 #[derive(Clone, Debug)]
 pub struct LayerTopology {
@@ -94,8 +94,8 @@ impl Topology {
             self.layers
                 .extend(vec![None; range.end - self.layers.len()]);
         }
-        for i in range.start..range.end {
-            self.layers[i] = Some(layer.clone());
+        for slot in self.layers.iter_mut().take(range.end).skip(range.start) {
+            *slot = Some(layer.clone());
         }
         self
     }
@@ -107,9 +107,9 @@ impl Topology {
 
         let mut range_layers = Vec::new();
         let mut pattern_layers = Vec::new();
-        for (index, (selector, DeserLayerTopology { isq, device })) in
-            deser.0.into_iter().enumerate()
-        {
+        for (index, (selector, layer)) in deser.0.into_iter().enumerate() {
+            // `0-8:` with nothing under it is a layer without overrides.
+            let DeserLayerTopology { isq, device } = layer.unwrap_or_default();
             let parsed_isq = if let Some(isq) = isq {
                 Some(parse_isq_value(&isq, None).map_err(anyhow::Error::msg)?)
             } else {
@@ -188,8 +188,8 @@ impl Topology {
             Self::with_capacity(capacity)
         };
         for (range, layer) in range_layers {
-            for i in range.start..range.end {
-                this.layers[i] = Some(layer.clone());
+            for slot in this.layers.iter_mut().take(range.end).skip(range.start) {
+                *slot = Some(layer.clone());
             }
         }
         this.patterns = pattern_layers;
@@ -315,6 +315,15 @@ mod tests {
         assert_eq!(overrides.len(), 2);
         assert_eq!(overrides[0].0.as_str(), "ffn\\.weight$");
         assert_eq!(overrides[1].0.as_str(), "ffn\\.");
+    }
+
+    #[test]
+    fn layer_without_settings_is_accepted() {
+        let topology = Topology::from_str("0-2:\n2-4:\n  isq: Q4K\n").unwrap();
+        assert_eq!(topology.layers.len(), 4);
+        let first = topology.layers[0].as_ref().unwrap();
+        assert!(first.isq.is_none() && first.device.is_none());
+        assert!(topology.layers[2].as_ref().unwrap().isq.is_some());
     }
 
     #[test]
