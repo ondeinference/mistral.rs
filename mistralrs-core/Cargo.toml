@@ -2,7 +2,7 @@
 name = "onde-mistralrs-core"
 readme = "../README.md"
 authors = ["Eric Buehler"]
-version = "0.9.6"
+version = "0.9.7"
 edition.workspace = true
 rust-version.workspace = true
 description.workspace = true
