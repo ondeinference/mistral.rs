@@ -1,7 +1,7 @@
 #![cfg(all(feature = "cuda", target_family = "unix"))]
 
 use candle_core::{DType, Device, Result, Tensor};
-use mistralrs_paged_attn::{flash_attn_sinks_varlen, flash_attn_sinks_varlen_packed};
+use onde_mistralrs_paged_attn::{flash_attn_sinks_varlen, flash_attn_sinks_varlen_packed};
 
 const HEADS: usize = 4;
 const KV_HEADS: usize = 2;

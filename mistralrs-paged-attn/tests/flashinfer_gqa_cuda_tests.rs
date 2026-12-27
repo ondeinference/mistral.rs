@@ -1,7 +1,7 @@
 #![cfg(all(feature = "cuda", target_family = "unix"))]
 
 use candle_core::{DType, Device, Result, Storage, Tensor};
-use mistralrs_paged_attn::{
+use onde_mistralrs_paged_attn::{
     flashinfer_decode, FlashInferDecodeScratch, KvCacheScales, DEFAULT_FP8_KV_CACHE_SCALES, USE_FP8,
 };
 use std::sync::Mutex;

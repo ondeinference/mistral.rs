@@ -7,7 +7,7 @@ use candle_core::{
     CudaDevice, DType, Device, Result, Tensor, D,
 };
 use half::{bf16, f16};
-use mistralrs_quant::{
+use onde_mistralrs_quant::{
     add_expert_delta_reference, launch_routed_lora_grouped, with_lora_execution, LoraExecution,
     LoraExecutionArena, LoraExpertDelta, LoraExpertExecution, LoraExpertInputMode,
     LoraExpertProjection, LoraExpertProjectionNames, LoraExpertProjectionWeights,

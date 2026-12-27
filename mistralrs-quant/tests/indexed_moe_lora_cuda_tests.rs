@@ -4,7 +4,7 @@ use candle_core::{
     quantized::GgmlDType, quantized::QTensor, DType, Device, Result, Storage, Tensor,
 };
 use half::f16;
-use mistralrs_quant::{
+use onde_mistralrs_quant::{
     moe_weighted_reduce_flat_same_dtype, IndexedMoeLoraDecode, IndexedMoeLoraWeights,
     IndexedMoeRouting,
 };

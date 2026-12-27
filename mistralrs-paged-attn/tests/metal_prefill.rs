@@ -3,7 +3,9 @@
 
 use candle_core::{DType, Device, Result, Tensor};
 use float8::F8E4M3;
-use mistralrs_paged_attn::{metal_paged_prefill, MetalPagedPrefillRequest, MetalPagedPrefillShape};
+use onde_mistralrs_paged_attn::{
+    metal_paged_prefill, MetalPagedPrefillRequest, MetalPagedPrefillShape,
+};
 
 const KEY_SCALE: f32 = 0.5;
 const VALUE_SCALE: f32 = 0.25;

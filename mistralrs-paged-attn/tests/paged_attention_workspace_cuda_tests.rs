@@ -2,7 +2,7 @@
 
 use candle_core::cuda::cudarc::driver::sys;
 use candle_core::{DType, Device, Result, Tensor};
-use mistralrs_paged_attn::paged_attention_with_window;
+use onde_mistralrs_paged_attn::paged_attention_with_window;
 
 const QUERY_HEADS: usize = 4;
 const KV_HEADS: usize = 2;

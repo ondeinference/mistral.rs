@@ -32,7 +32,7 @@ fn run_cutile_case(
     topk: usize,
     ids: Vec<u32>,
     weights: Vec<f32>,
-    act: mistralrs_quant::moe::cuda::GatedAct,
+    act: onde_mistralrs_quant::moe::cuda::GatedAct,
     tol: f32,
 ) -> Result<()> {
     let device = Device::new_cuda(0)?;
@@ -52,8 +52,8 @@ fn run_cutile_case(
     let dn_q = dn_cpu.to_dtype(DType::BF16)?.to_dtype(DType::F32)?;
 
     let act_fn = match act {
-        mistralrs_quant::moe::cuda::GatedAct::GeluTanh => gelu_tanh as fn(f32) -> f32,
-        mistralrs_quant::moe::cuda::GatedAct::Silu => silu as fn(f32) -> f32,
+        onde_mistralrs_quant::moe::cuda::GatedAct::GeluTanh => gelu_tanh as fn(f32) -> f32,
+        onde_mistralrs_quant::moe::cuda::GatedAct::Silu => silu as fn(f32) -> f32,
     };
     let mut expect = vec![0f32; num_tokens * hidden];
     for e in 0..num_experts {
@@ -85,7 +85,7 @@ fn run_cutile_case(
     let dn = dn_cpu.to_device(&device)?.to_dtype(DType::BF16)?;
     let num_valid = num_tokens * topk;
 
-    let cfg = mistralrs_quant::cutile::get_default_config(num_tokens, num_experts);
+    let cfg = onde_mistralrs_quant::cutile::get_default_config(num_tokens, num_experts);
 
     for offset in ROUTING_OFFSETS {
         let mut ids_data = vec![0u32; offset];
@@ -105,7 +105,7 @@ fn run_cutile_case(
             Storage::Cuda(c) => c.as_cuda_slice::<u32>()?,
             _ => candle_core::bail!("topk_ids must be cuda"),
         };
-        let (sids, eids, ntpp, em) = mistralrs_quant::moe::cuda::moe_align(
+        let (sids, eids, ntpp, em) = onde_mistralrs_quant::moe::cuda::moe_align(
             &ti_slice.slice(ti_layout.start_offset()..ti_layout.start_offset() + num_valid),
             num_tokens,
             num_experts,
@@ -114,10 +114,10 @@ fn run_cutile_case(
             dev,
         )?;
 
-        let ic1 = mistralrs_quant::cutile::cutile_grouped_gemm(
+        let ic1 = onde_mistralrs_quant::cutile::cutile_grouped_gemm(
             &xs, &gu, &sids, &eids, &ntpp, None, em, num_valid, topk, false, cfg, dev,
         )?;
-        let ic2 = mistralrs_quant::moe::cuda::act_and_mul(&ic1, inter, act, dev)?;
+        let ic2 = onde_mistralrs_quant::moe::cuda::act_and_mul(&ic1, inter, act, dev)?;
 
         let tw_flat = w_t.flatten_all()?.to_dtype(DType::F32)?.contiguous()?;
         let (tw_storage, tw_layout) = tw_flat.storage_and_layout();
@@ -126,7 +126,7 @@ fn run_cutile_case(
             Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
             _ => candle_core::bail!("topk_weights must be cuda"),
         };
-        let ic3 = mistralrs_quant::cutile::cutile_grouped_gemm(
+        let ic3 = onde_mistralrs_quant::cutile::cutile_grouped_gemm(
             &ic2,
             &dn,
             &sids,
@@ -140,7 +140,7 @@ fn run_cutile_case(
             cfg,
             dev,
         )?;
-        let got = mistralrs_quant::moe::cuda::moe_sum_bf16(&ic3, num_tokens, topk, dev)?
+        let got = onde_mistralrs_quant::moe::cuda::moe_sum_bf16(&ic3, num_tokens, topk, dev)?
             .to_dtype(DType::F32)?
             .to_device(&cpu)?
             .flatten_all()?
@@ -178,7 +178,7 @@ fn cutile_moe_silu_imbalanced_routing() -> Result<()> {
         topk,
         ids,
         weights,
-        mistralrs_quant::moe::cuda::GatedAct::Silu,
+        onde_mistralrs_quant::moe::cuda::GatedAct::Silu,
         0.1,
     )
 }

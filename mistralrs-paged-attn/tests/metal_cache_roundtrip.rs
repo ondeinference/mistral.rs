@@ -3,7 +3,9 @@
 
 use candle_core::{DType, Device, Result, Tensor};
 use float8::F8E4M3;
-use mistralrs_paged_attn::{gather_kv_cache, reshape_and_cache, METAL_PAGED_CACHE_VECTOR_BYTES};
+use onde_mistralrs_paged_attn::{
+    gather_kv_cache, reshape_and_cache, METAL_PAGED_CACHE_VECTOR_BYTES,
+};
 
 const KEY_SCALE: f32 = 4.0;
 const VALUE_SCALE: f32 = 8.0;

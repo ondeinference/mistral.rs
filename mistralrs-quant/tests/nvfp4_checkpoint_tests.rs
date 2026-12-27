@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use candle_core::{DType, Device, Result, Tensor};
 use float8::F8E4M3;
-use mistralrs_quant::{
+use onde_mistralrs_quant::{
     linear_no_bias, CheckpointLinearSpec, Nvfp4ActivationMode, Nvfp4Layer, Nvfp4LayerParts,
     Nvfp4LinearSpec, QuantMethod, QuantizedConfig, Shard, ShardedSafeTensors,
 };
@@ -752,7 +752,7 @@ fn packed_tensors(
 
 #[test]
 fn packed_nvfp4_preserves_output_shards_and_row_global_scales() -> Result<()> {
-    use mistralrs_quant::{ColumnParallelLayer, Comm, Id, LoraLayerRegistry};
+    use onde_mistralrs_quant::{ColumnParallelLayer, Comm, Id, LoraLayerRegistry};
     use std::sync::Arc;
 
     let device = Device::Cpu;
@@ -833,7 +833,7 @@ fn packed_nvfp4_preserves_output_shards_and_row_global_scales() -> Result<()> {
 
 #[test]
 fn packed_nvfp4_falls_back_for_distinct_calibrated_input_scales() -> Result<()> {
-    use mistralrs_quant::{ColumnParallelLayer, Comm, Id};
+    use onde_mistralrs_quant::{ColumnParallelLayer, Comm, Id};
     use std::sync::Arc;
 
     let device = Device::Cpu;
@@ -861,7 +861,7 @@ fn packed_nvfp4_falls_back_for_distinct_calibrated_input_scales() -> Result<()> 
 
 #[test]
 fn packed_nvfp4_permutes_output_layouts_and_keeps_exclusion_fallbacks() -> Result<()> {
-    use mistralrs_quant::{ColumnParallelLayer, Comm, Id, PackedOutputLayout};
+    use onde_mistralrs_quant::{ColumnParallelLayer, Comm, Id, PackedOutputLayout};
     use std::sync::Arc;
 
     const RUNTIME_TO_CANONICAL: [usize; OUTPUT_DIM] = [1, 3, 0, 2];
@@ -945,7 +945,7 @@ fn packed_nvfp4_permutes_output_layouts_and_keeps_exclusion_fallbacks() -> Resul
 
 #[test]
 fn packed_nvfp4_validates_identity_layout_lengths_and_output_shards() -> Result<()> {
-    use mistralrs_quant::{ColumnParallelLayer, Comm, Id, PackedOutputLayout};
+    use onde_mistralrs_quant::{ColumnParallelLayer, Comm, Id, PackedOutputLayout};
     use std::sync::Arc;
     let device = Device::Cpu;
     let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);

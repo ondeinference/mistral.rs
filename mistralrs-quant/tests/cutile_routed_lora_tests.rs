@@ -3,11 +3,11 @@
 use candle_core::cuda::cudarc::driver::{CudaSlice, DevicePtr, DeviceRepr};
 use candle_core::{CudaDevice, DType, Device, Result};
 use half::bf16;
-use mistralrs_quant::cutile::{
+use onde_mistralrs_quant::cutile::{
     try_cutile_routed_lora, try_cutile_routed_lora_no_sort, CutileRoutedLoraLaunch,
     CutileRoutedLoraStatus, CutileRoutedLoraUnsupported,
 };
-use mistralrs_quant::{
+use onde_mistralrs_quant::{
     RoutedLoraAdapterWeight, RoutedLoraCudaMetadata, RoutedLoraCudaWeightTable,
     RoutedLoraInputMode, RoutedLoraMetadataLayout, RoutedLoraProjectionLayout,
 };

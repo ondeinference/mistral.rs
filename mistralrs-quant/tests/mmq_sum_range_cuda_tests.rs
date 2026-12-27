@@ -4,7 +4,7 @@ use candle_core::{
     quantized::{GgmlDType, QStorage, QTensor},
     DType, Device, Result, Tensor,
 };
-use mistralrs_quant::{grouped_moe_mmq, grouped_moe_mmq_from_glu_pair};
+use onde_mistralrs_quant::{grouped_moe_mmq, grouped_moe_mmq_from_glu_pair};
 
 const QUANT_TYPES: [GgmlDType; 5] = [
     GgmlDType::Q4_0,
