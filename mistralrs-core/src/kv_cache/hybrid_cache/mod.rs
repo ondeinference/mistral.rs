@@ -855,9 +855,9 @@ impl HybridCache {
     }
 
     pub(crate) fn materialize_deferred_state_for_current_batch(&self) -> Result<()> {
-        if !self
+        if self
             .state_indices()
-            .is_some_and(|slots| slots.elem_count() != 0)
+            .is_none_or(|slots| slots.elem_count() == 0)
         {
             return Ok(());
         }
