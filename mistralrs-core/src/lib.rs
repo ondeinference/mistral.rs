@@ -250,11 +250,11 @@ pub use llguidance;
 
 /// `true` if `MISTRALRS_DEBUG=1`
 pub(crate) static DEBUG: AtomicBool = AtomicBool::new(false);
-pub static GLOBAL_HF_CACHE: OnceLock<PathBuf> = OnceLock::new();
+pub static GLOBAL_HF_CACHE: OnceLock<hf_hub::Cache> = OnceLock::new();
 
 /// Set the process-wide Hugging Face cache path before model discovery.
 pub fn set_hf_cache_path(path: impl Into<PathBuf>) {
-    GLOBAL_HF_CACHE.get_or_init(|| path.into());
+    GLOBAL_HF_CACHE.get_or_init(|| hf_hub::Cache::new(path.into()));
 }
 
 pub const DEFAULT_PREFIX_CACHE_N: usize = 16;

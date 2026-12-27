@@ -116,8 +116,10 @@ objc2-foundation = "0.3.2"
 dispatch2 = { version = "0.3.0", default-features = false, features = ["block2"] }
 safetensors = "0.8.0"
 toml = "0.9.11"
-hf-hub = { version = "1.0.0", default-features = false, features = [
-    "blocking",
+# Kept at 0.4.3 on purpose, see mistralrs-core/src/pipeline/hf/client.rs.
+hf-hub = { version = "0.4.3", default-features = false, features = [
+    "ureq",
+    "tokio",
     "rustls-tls",
 ] }
 itertools = "0.14.0"

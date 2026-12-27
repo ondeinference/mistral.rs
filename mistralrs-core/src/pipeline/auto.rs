@@ -306,7 +306,7 @@ impl AutoLoader {
         silent: bool,
     ) -> Result<ConfigArtifacts> {
         if let Some(cache) = self.hf_cache_path.as_ref() {
-            crate::GLOBAL_HF_CACHE.get_or_init(|| cache.clone());
+            crate::GLOBAL_HF_CACHE.get_or_init(|| hf_hub::Cache::new(cache.clone()));
         }
         let api = build_api_with_cache(token_source, !silent, self.hf_cache_path.clone())?;
         let revision = revision.unwrap_or_else(|| "main".to_string());

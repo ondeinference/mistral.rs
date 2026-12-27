@@ -243,7 +243,7 @@ fn load_config_artifacts(
     }
 
     let cache = resolve_hf_cache(hf_cache_path);
-    GLOBAL_HF_CACHE.get_or_init(|| cache.clone());
+    GLOBAL_HF_CACHE.get_or_init(|| hf_hub::Cache::new(cache.clone()));
 
     let api = build_api_with_cache(token_source, false, Some(cache))?;
     let revision = hf_revision.unwrap_or_else(|| "main".to_string());

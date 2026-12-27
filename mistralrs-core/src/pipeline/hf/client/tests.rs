@@ -19,7 +19,7 @@ const CHILD_CASE: &str = "MISTRALRS_HUB_TEST_CASE";
 const CHILD_ROOT: &str = "MISTRALRS_HUB_TEST_ROOT";
 const CHILD_TEST: &str = "pipeline::hf::client::tests::hub_environment_child";
 const COMMIT: &str = "1234567890123456789012345678901234567890";
-const XET_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const ETAG: &str = "fixture";
 const CONTENT: &[u8] = b"download fixture";
 const SERVER_POLL: Duration = Duration::from_millis(5);
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,10 +34,6 @@ struct TestServer {
 
 impl TestServer {
     fn new() -> Self {
-        Self::with_xet(false)
-    }
-
-    fn with_xet(advertise_xet: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -72,7 +68,7 @@ impl TestServer {
                 let path = request_line.next().unwrap();
                 let (status, body) = if path.contains("missing.bin") {
                     ("404 Not Found", Vec::new())
-                } else if path.contains("private.bin") || path.contains("/xet-") {
+                } else if path.contains("private.bin") {
                     ("401 Unauthorized", Vec::new())
                 } else if path.contains("/api/models/") {
                     (
@@ -84,17 +80,29 @@ impl TestServer {
                         .unwrap(),
                     )
                 } else if path.contains("/resolve/") {
-                    ("200 OK", CONTENT.to_vec())
+                    ("206 Partial Content", CONTENT.to_vec())
                 } else {
                     ("400 Bad Request", Vec::new())
                 };
-                let xet_header = if advertise_xet {
-                    format!("X-Xet-Hash: {XET_HASH}\r\n")
-                } else {
-                    String::new()
+                let range = request.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if !name.eq_ignore_ascii_case("range") {
+                        return None;
+                    }
+                    let (start, end) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+                    Some((start.parse::<usize>().unwrap(), end.parse::<usize>().ok()))
+                });
+                let (body, range_header) = match range {
+                    Some((start, end)) if status.starts_with("206") => {
+                        let end = end.unwrap_or(body.len() - 1);
+                        let header =
+                            format!("Content-Range: bytes {start}-{end}/{}\r\n", body.len());
+                        (body[start..=end].to_vec(), header)
+                    }
+                    _ => (body, String::new()),
                 };
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nETag: \"fixture\"\r\nX-Repo-Commit: {COMMIT}\r\n{xet_header}Connection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nETag: \"{ETAG}\"\r\nX-Repo-Commit: {COMMIT}\r\n{range_header}Connection: close\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).unwrap();
@@ -196,22 +204,26 @@ fn offline_uses_client_cache_override_for_sync_and_async() {
 }
 
 #[test]
-fn xet_bootstrap_uses_explicit_auth_and_preserves_denials() {
-    let server = TestServer::with_xet(true);
-    run_child("xet_auth", &server);
+fn download_sends_only_the_requested_token() {
+    let server = TestServer::new();
+    run_child("download_auth", &server);
     let requests = server.requests();
-    let token_requests = requests
+    let (without, with): (Vec<_>, Vec<_>) = requests
         .iter()
-        .filter(|request| request.contains("/xet-read-token/"))
-        .collect::<Vec<_>>();
-    assert_eq!(token_requests.len(), 2);
-    assert!(!token_requests[0]
-        .to_ascii_lowercase()
-        .contains("authorization:"));
-    assert!(token_requests[1].contains("Bearer explicit-token"));
-    assert!(!requests
+        .partition(|request| !request.to_ascii_lowercase().contains("authorization:"));
+    assert_eq!(without.len(), 2);
+    assert_eq!(with.len(), 2);
+    assert!(with
         .iter()
-        .any(|request| request.starts_with("GET /org/model/resolve/")));
+        .all(|request| request.contains("Bearer explicit-token")));
+}
+
+#[test]
+fn interrupted_download_resumes() {
+    let server = TestServer::new();
+    run_child("resume", &server);
+    let requests = server.requests();
+    assert!(requests.last().unwrap().contains("bytes=5-"));
 }
 
 #[test]
@@ -225,7 +237,6 @@ fn http_download_reuses_shared_cache() {
     assert!(requests
         .iter()
         .any(|request| request.contains("feature%2Ftest")));
-    assert!(!requests.iter().any(|request| request.contains("/xet-")));
     assert!(!requests
         .iter()
         .any(|request| request.to_ascii_lowercase().contains("authorization:")));
@@ -297,18 +308,23 @@ fn hub_environment_child() {
                 root.join("xdg/huggingface/hub")
             );
         }
-        "xet_auth" => {
-            for source in [
-                TokenSource::None,
-                TokenSource::Literal("explicit-token".into()),
+        "download_auth" => {
+            for (source, cache) in [
+                (TokenSource::None, "without-token"),
+                (TokenSource::Literal("explicit-token".into()), "with-token"),
             ] {
-                let client = HubClient::new(&source, false, Some(cache.clone())).unwrap();
-                let error = client
-                    .repo("org/model", "main")
-                    .get("model.bin")
-                    .unwrap_err();
-                assert_eq!(hf::api_error_status_code(&error), Some(401));
+                let client = HubClient::new(&source, false, Some(root.join(cache))).unwrap();
+                let path = client.repo("org/model", "main").get("model.bin").unwrap();
+                assert_eq!(fs::read(path).unwrap(), CONTENT);
             }
+        }
+        "resume" => {
+            let blobs = cache.join("models--org--model/blobs");
+            fs::create_dir_all(&blobs).unwrap();
+            fs::write(blobs.join(format!("{ETAG}.part")), &CONTENT[..5]).unwrap();
+            let client = HubClient::new(&TokenSource::None, false, Some(cache.clone())).unwrap();
+            let path = client.repo("org/model", "main").get("model.bin").unwrap();
+            assert_eq!(fs::read(path).unwrap(), CONTENT);
         }
         "offline" => {
             let global_cache = root.join("global-cache");

@@ -1140,7 +1140,7 @@ impl Loader for GGUFLoader {
     ) -> Result<ModelDownload> {
         let _progress_guard = ProgressScopeGuard::new(silent);
         if let Some(cache) = self.config.hf_cache_path.as_ref() {
-            GLOBAL_HF_CACHE.get_or_init(|| cache.clone());
+            GLOBAL_HF_CACHE.get_or_init(|| hf_hub::Cache::new(cache.clone()));
         }
         let revision = revision.unwrap_or_else(|| "main".to_string());
         if self.mmproj_filenames.as_ref().is_some_and(|filenames| {

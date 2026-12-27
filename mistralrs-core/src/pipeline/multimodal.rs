@@ -273,7 +273,7 @@ impl Loader for MultimodalLoader {
         let _progress_guard = ProgressScopeGuard::new(silent);
         self.validate_dynamic_lora()?;
         if let Some(cache) = self.hf_cache_path.as_ref() {
-            GLOBAL_HF_CACHE.get_or_init(|| cache.clone());
+            GLOBAL_HF_CACHE.get_or_init(|| hf_hub::Cache::new(cache.clone()));
         }
 
         let paths: anyhow::Result<Box<dyn ModelPaths>> = get_paths!(

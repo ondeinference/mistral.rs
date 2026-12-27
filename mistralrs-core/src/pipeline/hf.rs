@@ -6,7 +6,6 @@ use std::{
 };
 
 use anyhow::{anyhow, Result};
-use hf_hub::HFError;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::{trace, warn};
 
@@ -15,7 +14,7 @@ use crate::utils::tokens::get_token;
 mod client;
 pub(crate) use client::env_flag;
 use client::AsyncHubRepo;
-pub use client::{HubClient, HubRepo};
+pub use client::{HubClient, HubError, HubRepo};
 
 /// Env variable that, when set to a truthy value, disables all network calls
 /// to the Hugging Face Hub. Only cached files are used.
@@ -44,7 +43,11 @@ pub fn is_hf_hub_offline() -> bool {
 
 pub(crate) fn resolve_hf_cache(cache: Option<PathBuf>) -> PathBuf {
     cache
-        .or_else(|| crate::GLOBAL_HF_CACHE.get().cloned())
+        .or_else(|| {
+            crate::GLOBAL_HF_CACHE
+                .get()
+                .map(|cache| cache.path().clone())
+        })
         .or_else(hf_hub_cache_dir)
         .unwrap_or_else(|| PathBuf::from(".cache/huggingface/hub"))
 }
@@ -433,22 +436,11 @@ fn model_file_url(model_id: &str, revision: &str, file: &str) -> String {
     )
 }
 
-pub(crate) fn api_error_status_code(err: &HFError) -> Option<u16> {
-    match err {
-        HFError::AuthRequired { context }
-        | HFError::Forbidden { context }
-        | HFError::Http { context }
-        | HFError::Conflict { context }
-        | HFError::RateLimited { context, .. } => Some(context.status.as_u16()),
-        HFError::RepoNotFound { .. }
-        | HFError::EntryNotFound { .. }
-        | HFError::RevisionNotFound { .. } => Some(404),
-        HFError::Request { source, .. } => source.status().map(|status| status.as_u16()),
-        _ => None,
-    }
+pub(crate) fn api_error_status_code(err: &HubError) -> Option<u16> {
+    err.status_code()
 }
 
-pub(crate) fn should_propagate_api_error(err: &HFError) -> bool {
+pub(crate) fn should_propagate_api_error(err: &HubError) -> bool {
     matches!(api_error_status_code(err), Some(401 | 403 | 404))
 }
 
@@ -456,7 +448,7 @@ pub(crate) fn remote_issue_from_api_error(
     model_id: &Path,
     file: Option<&str>,
     revision: &str,
-    err: &HFError,
+    err: &HubError,
 ) -> RemoteAccessIssue {
     let target = match file {
         Some(file) => format!("`{file}` for `{}`", model_id.display()),
@@ -532,7 +524,7 @@ pub(crate) fn hf_api_error(
     model_id: &Path,
     file: Option<&str>,
     revision: &str,
-    err: &HFError,
+    err: &HubError,
 ) -> anyhow::Error {
     let status_code = api_error_status_code(err);
     let detail = err.to_string();
@@ -560,7 +552,7 @@ fn list_local_repo_files(model_id: &Path) -> Result<Vec<String>> {
 }
 
 fn repo_files_result(
-    files: std::result::Result<Vec<String>, HFError>,
+    files: std::result::Result<Vec<String>, HubError>,
     model_id: &Path,
     should_error: bool,
     revision: &str,
@@ -650,12 +642,7 @@ pub(crate) fn get_file(
     }
 
     api.get(file).map_err(|err| {
-        if is_hf_hub_offline()
-            && matches!(
-                err,
-                HFError::LocalEntryNotFound { .. } | HFError::EntryNotFound { .. }
-            )
-        {
+        if is_hf_hub_offline() && matches!(err, HubError::LocalEntryNotFound { .. }) {
             offline_missing_file_error(model_id, file, revision)
         } else {
             hf_api_error(model_id, Some(file), revision, &err)
@@ -668,7 +655,7 @@ pub(crate) fn try_get_file(
     api: &HubRepo,
     model_id: &Path,
     file: &str,
-) -> std::result::Result<Option<PathBuf>, HFError> {
+) -> std::result::Result<Option<PathBuf>, HubError> {
     if model_id.exists() {
         let path = model_id.join(file);
         if path.exists() {
@@ -680,7 +667,7 @@ pub(crate) fn try_get_file(
 
     match api.get(file) {
         Ok(p) => Ok(Some(p)),
-        Err(HFError::LocalEntryNotFound { .. }) if is_hf_hub_offline() => Ok(None),
+        Err(HubError::LocalEntryNotFound { .. }) if is_hf_hub_offline() => Ok(None),
         Err(err) => match api_error_status_code(&err) {
             Some(404) => Ok(None),
             _ => Err(err),
@@ -692,7 +679,7 @@ pub(crate) async fn try_get_file_async(
     api: &AsyncHubRepo,
     model_id: &Path,
     file: &str,
-) -> std::result::Result<Option<PathBuf>, HFError> {
+) -> std::result::Result<Option<PathBuf>, HubError> {
     if model_id.exists() {
         let path = model_id.join(file);
         if path.exists() {
@@ -704,7 +691,7 @@ pub(crate) async fn try_get_file_async(
 
     match api.get(file).await {
         Ok(p) => Ok(Some(p)),
-        Err(HFError::LocalEntryNotFound { .. }) if is_hf_hub_offline() => Ok(None),
+        Err(HubError::LocalEntryNotFound { .. }) if is_hf_hub_offline() => Ok(None),
         Err(err) => match api_error_status_code(&err) {
             Some(404) => Ok(None),
             _ => Err(err),
