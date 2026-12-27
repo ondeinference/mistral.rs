@@ -1338,6 +1338,21 @@ mod metal_tests {
         Ok(())
     }
 
+    /// Reference for the sorted gather: row `i` of `x` times the weights of expert `ids[i]`.
+    /// Selecting the weights per row instead would need `rows * n * k` floats, 16 GB for the largest case.
+    fn matmul_by_sorted_expert(x: &Tensor, weights: &Tensor, ids: &[u32]) -> Result<Tensor> {
+        let mut rows = 0;
+        let outputs = ids
+            .chunk_by(|a, b| a == b)
+            .map(|run| {
+                let input = x.narrow(0, rows, run.len())?;
+                rows += run.len();
+                input.matmul(&weights.get(run[0] as usize)?.t()?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::cat(&outputs, 0)
+    }
+
     // Cross-check the MLX-ported sorted-MoE kernel against a dequantized
     // reference. Catches RoPE-style layout / dispatch / unalignment bugs
     // before they hit the benchmark.
@@ -1389,11 +1404,7 @@ mod metal_tests {
                 bits,
             )?;
 
-            let w_sel = w_dequant.index_select(&sorted_ids, 0)?;
-            let y_ref = x
-                .unsqueeze(1)?
-                .matmul(&w_sel.transpose(1, 2)?)?
-                .squeeze(1)?;
+            let y_ref = matmul_by_sorted_expert(&x, &w_dequant, &sorted)?;
             let diff = (y_new - y_ref.clone())?
                 .abs()?
                 .max_all()?
@@ -1477,7 +1488,7 @@ mod metal_tests {
                 .collect();
             let mut sorted: Vec<u32> = ids_vec.clone();
             sorted.sort();
-            let sorted_ids = Tensor::from_vec(sorted, (m,), &device)?;
+            let sorted_ids = Tensor::from_vec(sorted.clone(), (m,), &device)?;
 
             let y_new = afq_gather_qmm_rhs_sorted_gate_up(
                 &x,
@@ -1493,16 +1504,8 @@ mod metal_tests {
                 /* act=Silu */ 0,
             )?;
 
-            let wg_sel = wg_d.index_select(&sorted_ids, 0)?;
-            let wu_sel = wu_d.index_select(&sorted_ids, 0)?;
-            let gate = x
-                .unsqueeze(1)?
-                .matmul(&wg_sel.transpose(1, 2)?)?
-                .squeeze(1)?;
-            let up = x
-                .unsqueeze(1)?
-                .matmul(&wu_sel.transpose(1, 2)?)?
-                .squeeze(1)?;
+            let gate = matmul_by_sorted_expert(&x, &wg_d, &sorted)?;
+            let up = matmul_by_sorted_expert(&x, &wu_d, &sorted)?;
             let y_ref = (gate.silu()? * up)?;
             let diff = (y_new - y_ref.clone())?
                 .abs()?
