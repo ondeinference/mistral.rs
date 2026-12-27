@@ -44,8 +44,8 @@ use crate::{
     openai::{
         normalize_chat_completion_tools, normalize_responses_tools, validate_openai_tool_choice,
         ChatCompletionChunkResponseBody, ChatCompletionRequest, ChatCompletionResponseBody,
-        Grammar, JsonSchemaResponseFormat, Message, MessageInnerContent, OpenAiToolSurface,
-        ResponseFormat,
+        Grammar, JsonSchemaResponseFormat, Message, MessageContent as OpenAiMessageContent,
+        MessageInnerContent, OpenAiToolSurface, ResponseFormat,
     },
     skills::SkillStore,
     streaming::{
@@ -78,6 +78,8 @@ use crate::{
 /// produced by the agentic loop are still reachable via `GET /v1/files/{id}` but
 /// are not embedded in the response JSON to keep the body bounded.
 const MAX_FILES_PER_RESPONSE: usize = 64;
+const WEB_SEARCH_DISABLED_MESSAGE: &str =
+    "Web search is not enabled on this server. Start it with `--enable-search` or `--agent` to allow it.";
 
 pub type ChatCompletionOnChunkCallback = OnChunkCallback<ChatCompletionChunkResponse>;
 
@@ -496,7 +498,7 @@ impl futures::Stream for ChatCompletionStreamer {
                     Response::ImageGeneration(_) => unreachable!(),
                     Response::Speech { .. } => unreachable!(),
                     Response::Raw { .. } => unreachable!(),
-                    Response::Embeddings { .. } => unreachable!(),
+                    Response::Embeddings { .. } | Response::Decision { .. } => unreachable!(),
                 }
             }
             Poll::Ready(None) => {
@@ -534,9 +536,10 @@ impl IntoResponse for ChatCompletionResponder {
 fn parse_reasoning_controls(
     enable_thinking: Option<bool>,
     effort: Option<&str>,
+    reasoning_max_tokens: Option<usize>,
 ) -> Result<(Option<bool>, Option<ReasoningEffort>)> {
     let effort = effort.map(str::parse).transpose()?;
-    resolve_reasoning_controls(enable_thinking, effort)?;
+    resolve_reasoning_controls(enable_thinking, effort)?.validate_budget(reasoning_max_tokens)?;
     Ok((enable_thinking, effort))
 }
 
@@ -547,6 +550,42 @@ fn insert_reasoning_content(output: &mut IndexMap<String, MessageContent>, messa
             Either::Left(reasoning_content.clone()),
         );
     }
+}
+
+fn normalize_text_content(content: OpenAiMessageContent) -> Result<OpenAiMessageContent> {
+    let Either::Right(parts) = content.deref() else {
+        return Ok(content);
+    };
+    if parts.len() != 1
+        || !parts[0]
+            .get("type")
+            .is_none_or(|kind| matches!(kind.deref(), Either::Left(kind) if kind == "text"))
+    {
+        return Ok(content);
+    }
+    let text = parts[0]
+        .get("text")
+        .context("Expected `text` key in input message.")?
+        .as_ref()
+        .left()
+        .context("Input message `text` must be a string.")?
+        .clone();
+    Ok(OpenAiMessageContent::from_text(text))
+}
+
+fn input_audio_url(part: &HashMap<String, MessageInnerContent>) -> Result<String> {
+    let audio = part
+        .get("input_audio")
+        .context("Audio content must have an input_audio object")?
+        .as_ref()
+        .right()
+        .context("input_audio must be an object")?;
+    mistralrs_core::input_audio_data_url(
+        audio.get("data").context("input_audio.data is required")?,
+        audio
+            .get("format")
+            .context("input_audio.format is required")?,
+    )
 }
 
 pub struct ChatCompletionParseContext {
@@ -582,6 +621,26 @@ pub async fn parse_request(
 
     // Validate that the requested model matches the loaded model
     validate_model_name(&oairequest.model, state.clone())?;
+    let model = (oairequest.model != "default").then_some(oairequest.model.as_str());
+
+    let audio_output = mistralrs_core::ChatAudioRequest::from_modalities(
+        oairequest.modalities.as_deref(),
+        oairequest.audio.as_ref(),
+        oairequest.stream.unwrap_or(false),
+    )?;
+    if audio_output.is_some() {
+        let config = state.config(model).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            matches!(
+                config.category,
+                ModelCategory::Text | ModelCategory::Multimodal { .. }
+            ) && config
+                .modalities
+                .output
+                .contains(&mistralrs_core::SupportedModality::Audio),
+            "The requested model does not support audio output"
+        );
+    }
 
     let mut enable_thinking = oairequest.enable_thinking;
     let mut reasoning_effort = oairequest.reasoning_effort.clone();
@@ -599,8 +658,18 @@ pub async fn parse_request(
             }
         }
     }
-    let (enable_thinking, reasoning_effort) =
-        parse_reasoning_controls(enable_thinking, reasoning_effort.as_deref())?;
+    let (enable_thinking, reasoning_effort) = parse_reasoning_controls(
+        enable_thinking,
+        reasoning_effort.as_deref(),
+        oairequest.reasoning_max_tokens,
+    )?;
+    if oairequest.reasoning_max_tokens.is_some() {
+        let config = state.config(model).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            config.supports_reasoning_budget,
+            "`reasoning_max_tokens` / `thinking.budget_tokens` requires autoregressive text generation with a supported end-of-thinking marker"
+        );
+    }
 
     let mut normalized_tools = match tool_surface {
         OpenAiToolSurface::ChatCompletions => {
@@ -613,6 +682,12 @@ pub async fn parse_request(
         .shell_skill_references
         .extend(oairequest.shell_skill_references);
     validate_openai_tool_choice(oairequest.tool_choice.as_ref(), &normalized_tools)?;
+    if normalized_tools.web_search_options.is_some() {
+        anyhow::ensure!(
+            state.has_search(model).map_err(anyhow::Error::msg)?,
+            WEB_SEARCH_DISABLED_MESSAGE
+        );
+    }
     let shell_options = if normalized_tools.shell_skill_references.is_empty() {
         None
     } else {
@@ -632,18 +707,22 @@ pub async fn parse_request(
             let mut audio_urls = Vec::new();
             let mut video_urls = Vec::new();
             for message in req_messages {
-                let content = match message.content.as_deref() {
-                    Some(content) => content.clone(),
+                anyhow::ensure!(
+                    message.audio.is_none(),
+                    "audio.id requires the server audio history store; resend the assistant transcript as content"
+                );
+                let content = match &message.content {
+                    Some(content) => normalize_text_content(content.clone())?,
                     None => {
                         // Templates render tool_calls themselves; HF treats a missing content as empty text
                         message.tool_calls.as_ref().context(
                             "No content was provided, expected tool calls to be provided.",
                         )?;
-                        Either::Left(String::new())
+                        OpenAiMessageContent::from_text(String::new())
                     }
                 };
 
-                match &content {
+                match content.deref() {
                     Either::Left(content) => {
                         let mut message_map: IndexMap<
                             String,
@@ -704,31 +783,9 @@ pub async fn parse_request(
                         messages.push(message_map);
                     }
                     Either::Right(image_messages) => {
-                        // If there is only one message, it is possible a text message
-                        // found when rig is used as client. In this case, we need to check if
-                        // the message is a text message or an image message.
-                        if image_messages.len() == 1 && !image_messages[0].contains_key("type") {
-                            if !image_messages[0].contains_key("text") {
-                                anyhow::bail!("Expected `text` key in input message.");
-                            }
-                            let content = match image_messages[0]["text"].deref() {
-                                Either::Left(left) => left.to_string(),
-                                Either::Right(right) => format!("{right:?}"),
-                            };
-                            let mut message_map: IndexMap<
-                                String,
-                                Either<String, Vec<IndexMap<String, Value>>>,
-                            > = IndexMap::new();
-                            message_map
-                                .insert("role".to_string(), Either::Left(message.role.clone()));
-                            message_map.insert("content".to_string(), Either::Left(content));
-                            insert_reasoning_content(&mut message_map, &message);
-                            messages.push(message_map);
-                            continue;
-                        }
                         if message.role != "user" {
                             anyhow::bail!(
-                                "Role for an image message must be `user`, but it is {}",
+                                "Role for a media message must be `user`, but it is {}",
                                 message.role
                             );
                         }
@@ -780,6 +837,11 @@ pub async fn parse_request(
                                             .clone(),
                                     });
                                 }
+                                Some(MessageInnerContent(Either::Left(x))) if x == "input_audio" => {
+                                    items.push(ContentPart::Audio {
+                                        audio_url: input_audio_url(image_message)?,
+                                    });
+                                }
                                 Some(MessageInnerContent(Either::Left(x))) if x == "video_url" => {
                                     items.push(ContentPart::Video {
                                         video_url: image_message
@@ -817,7 +879,7 @@ pub async fn parse_request(
                                     }
                                     items.push(ContentPart::File { spec });
                                 }
-                                _ => anyhow::bail!("Expected array content sub-content to be one of `text`, `image_url`, `audio_url`, `video_url`, or `file`.")
+                                _ => anyhow::bail!("Expected array content sub-content to be one of `text`, `image_url`, `input_audio`, `audio_url`, `video_url`, or `file`.")
                             }
                         }
 
@@ -872,7 +934,7 @@ pub async fn parse_request(
                             || !video_urls_iter.is_empty()
                         {
                             if let Ok(ModelCategory::Multimodal { prefixer, .. }) =
-                                state.get_model_category(None)
+                                state.get_model_category(model)
                             {
                                 let mut prefixed = text_content;
 
@@ -970,7 +1032,7 @@ pub async fn parse_request(
                 }
 
                 // Parse videos
-                let video_sampling = match state.get_model_category(None) {
+                let video_sampling = match state.get_model_category(model) {
                     Ok(ModelCategory::Multimodal { video_sampling, .. }) => Some(video_sampling),
                     _ => None,
                 };
@@ -1044,9 +1106,14 @@ pub async fn parse_request(
             None => Constraint::None,
         },
     };
+    anyhow::ensure!(
+        oairequest.reasoning_max_tokens.is_none() || matches!(constraint, Constraint::None),
+        "`reasoning_max_tokens` / `thinking.budget_tokens` cannot be combined with constrained output (`grammar` or a JSON response format)"
+    );
 
     Ok((
         Request::Normal(Box::new(NormalRequest {
+            audio_output,
             id: state.next_request_id(),
             queued_at: None,
             messages,
@@ -1060,6 +1127,7 @@ pub async fn parse_request(
                 presence_penalty: oairequest.presence_penalty,
                 repetition_penalty: oairequest.repetition_penalty,
                 max_len: oairequest.max_tokens,
+                reasoning_max_tokens: oairequest.reasoning_max_tokens,
                 stop_toks,
                 ignore_eos: oairequest.ignore_eos,
                 logits_bias: oairequest.logit_bias,
@@ -1121,6 +1189,7 @@ pub async fn chatcompletions(
     State(state): ExtractedMistralRsState,
     Extension(agentic_defaults): Extension<AgenticDefaults>,
     Extension(skill_store): Extension<Arc<SkillStore>>,
+    history: Option<Extension<Arc<crate::audio_history::AudioHistoryStore>>>,
     stream_outcome: Option<Extension<StreamOutcomeHandle>>,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> ChatCompletionResponder {
@@ -1141,6 +1210,21 @@ pub async fn chatcompletions(
         return ChatCompletionResponder::ValidationError(Box::new(error));
     }
     let model_override = request_model_override(requested_model, &oairequest.model);
+
+    let history = history.map(|Extension(store)| store);
+    if let Some(store) = &history {
+        if let Err(error) = store.resolve_messages(&mut oairequest.messages) {
+            return handle_completion_validation_error(state, error.into());
+        }
+    }
+    let audio_options =
+        oairequest
+            .audio
+            .as_ref()
+            .map(|audio| crate::audio_history::AudioResponseOptions {
+                format: audio.format,
+                choices: oairequest.n_choices,
+            });
 
     // Apply server-level default for max_tool_rounds (per-request value takes priority)
     oairequest.max_tool_rounds = oairequest
@@ -1203,6 +1287,10 @@ pub async fn chatcompletions(
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
         return handle_error(state, e.into());
+    }
+
+    if let (Some(store), Some(options)) = (history, audio_options) {
+        rx = crate::audio_history::decorate_responses(rx, state.clone(), model_id, options, store);
     }
 
     if is_streaming {
@@ -1357,7 +1445,7 @@ pub fn match_responses(state: SharedMistralRsState, response: Response) -> ChatC
         Response::ImageGeneration(_) => unreachable!(),
         Response::Speech { .. } => unreachable!(),
         Response::Raw { .. } => unreachable!(),
-        Response::Embeddings { .. } => unreachable!(),
+        Response::Embeddings { .. } | Response::Decision { .. } => unreachable!(),
         Response::AgenticToolCallProgress { .. } => unreachable!(),
         Response::BlockDenoisingProgress(_) => unreachable!(),
         Response::AgenticToolApprovalRequired { .. } => unreachable!(),
@@ -1371,22 +1459,28 @@ mod tests {
 
     #[test]
     fn reasoning_controls_normalize_http_values() {
-        assert_eq!(parse_reasoning_controls(None, None).unwrap(), (None, None));
         assert_eq!(
-            parse_reasoning_controls(None, Some(" NONE ")).unwrap(),
+            parse_reasoning_controls(None, None, None).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            parse_reasoning_controls(None, Some(" NONE "), None).unwrap(),
             (None, Some(ReasoningEffort::Off))
         );
         assert_eq!(
-            parse_reasoning_controls(None, Some("XHIGH")).unwrap(),
+            parse_reasoning_controls(None, Some("XHIGH"), None).unwrap(),
             (None, Some(ReasoningEffort::XHigh))
         );
     }
 
     #[test]
     fn reasoning_controls_validate_http_values() {
-        assert!(parse_reasoning_controls(None, Some("extreme")).is_err());
-        assert!(parse_reasoning_controls(Some(true), Some("off")).is_err());
-        assert!(parse_reasoning_controls(Some(false), Some("high")).is_err());
+        assert!(parse_reasoning_controls(None, Some("extreme"), None).is_err());
+        assert!(parse_reasoning_controls(Some(true), Some("off"), None).is_err());
+        assert!(parse_reasoning_controls(Some(false), Some("high"), None).is_err());
+        assert!(parse_reasoning_controls(Some(false), None, Some(1)).is_err());
+        assert!(parse_reasoning_controls(None, Some("off"), Some(1)).is_err());
+        assert!(parse_reasoning_controls(None, Some("high"), Some(0)).is_ok());
     }
 
     #[test]

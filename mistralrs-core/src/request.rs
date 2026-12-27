@@ -40,6 +40,105 @@ pub enum ImageGenerationResponseFormat {
 
 pub type MessageContent = Either<String, Vec<IndexMap<String, Value>>>;
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum ChatAudioMode {
+    Audio,
+    TextAudio,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum ChatAudioFormat {
+    Wav,
+    Pcm16,
+    Mp3,
+    Flac,
+    Opus,
+    Aac,
+}
+
+impl ChatAudioFormat {
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Wav => "audio/wav",
+            Self::Pcm16 => "audio/pcm",
+            Self::Mp3 => "audio/mpeg",
+            Self::Flac => "audio/flac",
+            Self::Opus => "audio/ogg; codecs=opus",
+            Self::Aac => "audio/aac",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatAudioRequest {
+    pub mode: ChatAudioMode,
+    pub format: ChatAudioFormat,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ChatAudioConfig {
+    pub format: ChatAudioFormat,
+    pub voice: Option<String>,
+}
+
+impl ChatAudioRequest {
+    pub fn from_modalities(
+        modalities: Option<&[String]>,
+        audio: Option<&ChatAudioConfig>,
+        streaming: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(modalities) = modalities else {
+            anyhow::ensure!(
+                audio.is_none(),
+                "audio requires modalities containing audio"
+            );
+            return Ok(None);
+        };
+        let mut text = false;
+        let mut speech = false;
+        for modality in modalities {
+            match modality.as_str() {
+                "text" if !text => text = true,
+                "audio" if !speech => speech = true,
+                _ => anyhow::bail!("modalities must contain unique text and/or audio entries"),
+            }
+        }
+        anyhow::ensure!(text || speech, "modalities must not be empty");
+        if !speech {
+            anyhow::ensure!(
+                audio.is_none(),
+                "audio requires modalities containing audio"
+            );
+            return Ok(None);
+        }
+        let audio = audio.ok_or_else(|| anyhow::anyhow!("Audio output requires audio.format"))?;
+        anyhow::ensure!(
+            audio
+                .voice
+                .as_deref()
+                .is_none_or(|voice| voice == "default"),
+            "This model uses its default voice; set audio.voice to default or omit it"
+        );
+        anyhow::ensure!(
+            !streaming || audio.format == ChatAudioFormat::Pcm16,
+            "Streaming audio requires audio.format=pcm16"
+        );
+        Ok(Some(Self {
+            mode: if text {
+                ChatAudioMode::TextAudio
+            } else {
+                ChatAudioMode::Audio
+            },
+            format: audio.format,
+        }))
+    }
+}
+
 /// Reasoning effort passed to chat templates. `none` is a parse-only alias for `off`.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(eq, eq_int))]
@@ -47,6 +146,8 @@ pub type MessageContent = Either<String, Vec<IndexMap<String, Value>>>;
 pub enum ReasoningEffort {
     /// Disable reasoning.
     Off,
+    /// Lowest reasoning effort, for chat templates that define a tier below `low`.
+    Minimal,
     /// Low reasoning effort.
     Low,
     /// Medium reasoning effort.
@@ -62,6 +163,7 @@ impl ReasoningEffort {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
@@ -87,10 +189,12 @@ impl utoipa::PartialSchema for ReasoningEffort {
                     "Reasoning effort. `none` aliases `off`; `max` aliases `xhigh`.",
                 ))
                 .enum_values(Some(
-                    ["off", "none", "low", "medium", "high", "xhigh", "max"]
-                        .into_iter()
-                        .map(|value| Value::String(value.to_string()))
-                        .collect::<Vec<_>>(),
+                    [
+                        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+                    ]
+                    .into_iter()
+                    .map(|value| Value::String(value.to_string()))
+                    .collect::<Vec<_>>(),
                 ))
                 .build(),
         ))
@@ -108,7 +212,7 @@ impl std::fmt::Display for ReasoningEffort {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "invalid reasoning effort `{value}`; expected one of: off, none, low, medium, high, xhigh, max"
+    "invalid reasoning effort `{value}`; expected one of: off, none, minimal, low, medium, high, xhigh, max"
 )]
 /// Error returned when a reasoning effort string is invalid.
 pub struct ReasoningEffortParseError {
@@ -121,6 +225,7 @@ impl std::str::FromStr for ReasoningEffort {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" | "none" => Ok(Self::Off),
+            "minimal" => Ok(Self::Minimal),
             "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
@@ -154,6 +259,15 @@ pub struct ResolvedReasoningControls {
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
+impl ResolvedReasoningControls {
+    pub fn validate_budget(&self, limit: Option<usize>) -> Result<(), ReasoningControlError> {
+        if limit.is_some_and(|limit| limit > 0) && !self.enable_thinking {
+            return Err(ReasoningControlError::BudgetWithThinkingDisabled);
+        }
+        Ok(())
+    }
+}
+
 /// Contradictory reasoning controls supplied by a caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReasoningControlError {
@@ -161,6 +275,10 @@ pub enum ReasoningControlError {
     OffWithThinkingEnabled,
     #[error("reasoning effort `{0}` conflicts with enable_thinking=false")]
     EffortWithThinkingDisabled(ReasoningEffort),
+    #[error(
+        "`reasoning_max_tokens` / `thinking.budget_tokens` must be zero when thinking is disabled"
+    )]
+    BudgetWithThinkingDisabled,
 }
 
 /// Validate reasoning controls and derive the effective thinking toggle.
@@ -188,6 +306,7 @@ pub fn resolve_reasoning_controls(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 /// Message or messages for a [`Request`].
 pub enum RequestMessage {
+    Decision(crate::decision::DecisionRequest),
     Chat {
         messages: Vec<IndexMap<String, MessageContent>>,
         enable_thinking: Option<bool>,
@@ -413,6 +532,8 @@ impl WebSearchOptions {
 /// - `return_raw_logits`: Return raw logits.
 /// - `truncate_sequence`: Whether to truncate the prompt if it exceeds the model's maximum context length.
 pub struct NormalRequest {
+    #[serde(default)]
+    pub audio_output: Option<ChatAudioRequest>,
     pub messages: RequestMessage,
     pub sampling_params: SamplingParams,
     /// Initializes an independent sampling stream for every generated choice.
@@ -473,6 +594,52 @@ pub struct NormalRequest {
 }
 
 impl NormalRequest {
+    pub(crate) fn validate_reasoning_budget(&self) -> anyhow::Result<()> {
+        let Some(limit) = self.sampling_params.reasoning_max_tokens else {
+            return Ok(());
+        };
+        if let RequestMessage::Chat {
+            enable_thinking,
+            reasoning_effort,
+            ..
+        }
+        | RequestMessage::MultimodalChat {
+            enable_thinking,
+            reasoning_effort,
+            ..
+        } = &self.messages
+        {
+            resolve_reasoning_controls(*enable_thinking, *reasoning_effort)?
+                .validate_budget(Some(limit))?;
+        }
+        anyhow::ensure!(
+            matches!(self.constraint, Constraint::None),
+            "`reasoning_max_tokens` / `thinking.budget_tokens` cannot be combined with constrained decoding"
+        );
+        anyhow::ensure!(
+            !self.return_raw_logits,
+            "`reasoning_max_tokens` / `thinking.budget_tokens` requires text generation rather than raw logits"
+        );
+        Ok(())
+    }
+
+    pub fn decision(
+        input: crate::decision::DecisionRequest,
+        response: Sender<Response>,
+        id: usize,
+        model_id: Option<String>,
+    ) -> Self {
+        let mut request = Self::new_simple(
+            RequestMessage::Decision(input),
+            SamplingParams::deterministic(),
+            response,
+            id,
+            None,
+            None,
+        );
+        request.model_id = model_id;
+        request
+    }
     pub(crate) fn response_is_closed(&self) -> bool {
         self.response.is_closed()
     }
@@ -503,6 +670,7 @@ impl NormalRequest {
     ) -> Self {
         Self {
             messages,
+            audio_output: None,
             sampling_params,
             seed: None,
             response,
@@ -641,6 +809,7 @@ mod tests {
         let cases = [
             ("off", ReasoningEffort::Off),
             (" none ", ReasoningEffort::Off),
+            ("Minimal", ReasoningEffort::Minimal),
             ("LOW", ReasoningEffort::Low),
             ("Medium", ReasoningEffort::Medium),
             ("high", ReasoningEffort::High),
@@ -656,7 +825,7 @@ mod tests {
                 .parse::<ReasoningEffort>()
                 .unwrap_err()
                 .to_string(),
-            "invalid reasoning effort `extreme`; expected one of: off, none, low, medium, high, xhigh, max"
+            "invalid reasoning effort `extreme`; expected one of: off, none, minimal, low, medium, high, xhigh, max"
         );
         assert_eq!(
             serde_json::from_str::<ReasoningEffort>(r#"" NoNe ""#).unwrap(),
@@ -716,6 +885,63 @@ mod tests {
                 ReasoningEffort::High
             ))
         );
+    }
+
+    fn budgeted_chat_request(
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<ReasoningEffort>,
+        limit: usize,
+    ) -> NormalRequest {
+        let (response, _) = tokio::sync::mpsc::channel(1);
+        NormalRequest::new_simple(
+            RequestMessage::Chat {
+                messages: Vec::new(),
+                enable_thinking,
+                reasoning_effort,
+            },
+            SamplingParams {
+                reasoning_max_tokens: Some(limit),
+                ..SamplingParams::neutral()
+            },
+            response,
+            0,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn reasoning_budget_validates_sdk_controls_before_disabling_thinking() {
+        for (enabled, effort, limit) in [
+            (true, Some(ReasoningEffort::Off), 0),
+            (false, Some(ReasoningEffort::High), 0),
+            (false, None, 1),
+        ] {
+            assert!(budgeted_chat_request(Some(enabled), effort, limit)
+                .validate_reasoning_budget()
+                .is_err());
+        }
+        assert!(budgeted_chat_request(Some(false), None, 0)
+            .validate_reasoning_budget()
+            .is_ok());
+    }
+
+    #[test]
+    fn reasoning_budget_rejects_incompatible_output_modes() {
+        let mut request = budgeted_chat_request(None, None, 1);
+        request.constraint = Constraint::JsonSchema(serde_json::json!({"type": "object"}));
+        assert!(request
+            .validate_reasoning_budget()
+            .unwrap_err()
+            .to_string()
+            .contains("constrained decoding"));
+        request.constraint = Constraint::None;
+        request.return_raw_logits = true;
+        assert!(request
+            .validate_reasoning_budget()
+            .unwrap_err()
+            .to_string()
+            .contains("raw logits"));
     }
 
     #[test]

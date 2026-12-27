@@ -95,19 +95,6 @@ fn adjust_cache_mask(mask: &AttentionMask, kv_len: usize) -> Result<AttentionMas
     Ok(mask.clone())
 }
 
-fn select_paged_mm_prefix_path(
-    requires_noncausal: bool,
-    is_paged: bool,
-    supported_backend: bool,
-    packed: bool,
-    has_range_metadata: bool,
-) -> Result<bool> {
-    if requires_noncausal && packed && !has_range_metadata {
-        candle_core::bail!("packed Gemma 4 multimodal prefill is missing noncausal range metadata");
-    }
-    Ok(requires_noncausal && is_paged && supported_backend && has_range_metadata)
-}
-
 /// Proportional RoPE for Gemma4 full-attention layers.
 ///
 /// Unlike standard RotaryEmbedding, this computes inv_freq for only the first
@@ -259,7 +246,7 @@ impl Gemma4Router {
         let normed = xs.apply(&self.norm)?;
 
         let router_input = normed.to_dtype(self.proj.weight().dtype())?;
-        let logits = router_input.apply(&self.proj)?;
+        let logits = crate::layers::router_linear(&self.proj, &router_input)?;
         let logits = match &self.proj_lora {
             Some(site) => mistralrs_quant::apply_dynamic_lora_delta(site, &router_input, logits)?,
             None => logits,
@@ -1901,7 +1888,10 @@ impl TextModel {
     }
 
     pub fn embed_tokens(&self, input_ids: &Tensor) -> Result<Tensor> {
-        self.embed_tokens.embedding_forward(input_ids, self.dtype)? * self.embed_tokens_scale
+        self.embed_tokens.embedding_forward(
+            input_ids,
+            mistralrs_quant::EmbeddingOutput::scaled(self.dtype, self.embed_tokens_scale),
+        )
     }
 
     pub fn supports_packed_prefill(&self) -> bool {
@@ -1975,9 +1965,10 @@ impl TextModel {
         let (b, seq, _) = inputs_embeds.dims3()?;
 
         // 1. Token-level per-layer embeddings: [b, seq, num_layers * ple_dim]
-        let embedded = ple_emb.embedding_forward(ple_input_ids, self.dtype)?;
-        // Scale by sqrt(ple_dim)
-        let embedded = (embedded * (ple_dim as f64).sqrt())?;
+        let embedded = ple_emb.embedding_forward(
+            ple_input_ids,
+            mistralrs_quant::EmbeddingOutput::scaled(self.dtype, (ple_dim as f64).sqrt()),
+        )?;
         // Reshape to [b, seq, num_layers, ple_dim]
         let embedded = embedded.reshape((b, seq, self.num_hidden_layers, ple_dim))?;
 
@@ -2143,7 +2134,7 @@ impl TextModel {
         let has_range_metadata = ctx
             .paged_input_metadata()
             .is_some_and(|metadata| metadata.has_noncausal_mm_context);
-        let use_paged_mm_prefix_path = select_paged_mm_prefix_path(
+        let use_paged_mm_prefix_path = crate::paged_attention::plan::select_paged_mm_prefix_path(
             active_bidirectional_attention == Gemma4BidirectionalAttention::Vision,
             ctx.is_paged(),
             crate::attention::supports_compact_paged_prefill(xs.device()),
@@ -2704,8 +2695,8 @@ mod tests {
     };
 
     use super::{
-        gemma4_moe_weight_prefix, is_paged_decode_forward, select_paged_mm_prefix_path,
-        sliding_decode_kv_window, Gemma4Router, TextModel,
+        gemma4_moe_weight_prefix, is_paged_decode_forward, sliding_decode_kv_window, Gemma4Router,
+        TextModel,
     };
     use candle_core::{DType, Device, Tensor};
     use mistralrs_quant::{
@@ -2832,14 +2823,6 @@ mod tests {
             vec![vec![2., 3., 4.], vec![7., 8., 9.]]
         );
         Ok(())
-    }
-
-    #[test]
-    fn paged_mm_prefix_requires_range_metadata() {
-        assert!(!select_paged_mm_prefix_path(true, true, true, false, false).unwrap());
-        assert!(select_paged_mm_prefix_path(true, true, true, true, false).is_err());
-        assert!(select_paged_mm_prefix_path(true, true, true, true, true).unwrap());
-        assert!(!select_paged_mm_prefix_path(false, true, true, true, false).unwrap());
     }
 
     #[test]

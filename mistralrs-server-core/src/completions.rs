@@ -170,7 +170,7 @@ impl futures::Stream for CompletionStreamer {
                     Response::ModelError(_, _) => unreachable!(),
                     Response::Speech { .. } => unreachable!(),
                     Response::Raw { .. } => unreachable!(),
-                    Response::Embeddings { .. } => unreachable!(),
+                    Response::Embeddings { .. } | Response::Decision { .. } => unreachable!(),
                 }
             }
             Poll::Ready(None) => {
@@ -235,6 +235,7 @@ pub fn parse_request(
 
     Ok((
         Request::Normal(Box::new(NormalRequest {
+            audio_output: None,
             id: state.next_request_id(),
             queued_at: None,
             messages: RequestMessage::Completion {
@@ -252,6 +253,7 @@ pub fn parse_request(
                 presence_penalty: oairequest.presence_penalty,
                 repetition_penalty: oairequest.repetition_penalty,
                 max_len: oairequest.max_tokens,
+                reasoning_max_tokens: None,
                 stop_toks,
                 ignore_eos: oairequest.ignore_eos,
                 logits_bias: oairequest.logit_bias,
@@ -455,7 +457,7 @@ pub fn match_responses(state: SharedMistralRsState, response: Response) -> Compl
         Response::ImageGeneration(_) => unreachable!(),
         Response::Speech { .. } => unreachable!(),
         Response::Raw { .. } => unreachable!(),
-        Response::Embeddings { .. } => unreachable!(),
+        Response::Embeddings { .. } | Response::Decision { .. } => unreachable!(),
         Response::AgenticToolCallProgress { .. } => unreachable!(),
         Response::BlockDenoisingProgress(_) => unreachable!(),
         Response::AgenticToolApprovalRequired { .. } => unreachable!(),

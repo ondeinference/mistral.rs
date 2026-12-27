@@ -85,7 +85,7 @@ fn activate_required_tool_call_grammar(
         tracing::warn!("Cannot force required tool call: llguidance is unavailable");
         return;
     };
-    crate::tools::specialize_required_tool_call_grammar(&mut grm, factory.tok_env().tok_trie());
+    crate::tools::specialize_tool_call_grammar(&mut grm, factory.tok_env().tok_trie());
     match crate::pipeline::llg::constraint_from_llg_grammar(factory, grm) {
         Ok(matcher) => {
             seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
@@ -194,7 +194,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     eos_tok: Option<&[u32]>,
     use_prefix_cacher: bool,
 ) -> Result<()> {
-    let is_done = seq.is_done(logprobs.token, eos_tok, this.get_metadata().max_seq_len);
+    let is_done = seq.is_done(logprobs.token, eos_tok, this.get_metadata().max_model_len);
     let metadata = this.get_metadata();
     let tok_env = metadata.tok_env().ok_or(candle_core::Error::Msg(
         "`finish_or_add_toks_to_seq` requires the pipeline to have a token trie".to_string(),
@@ -203,9 +203,19 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     // delimiters like <tool_call>, [TOOL_CALLS], <|python_tag|>) or when think tag
     // mode is enabled (so <think>/<\/think> delimiters are visible in the output).
     let include_special = seq.tool_call_state.is_some() || seq.needs_special_tokens();
-    let mut completion_bytes = tok_env
-        .tok_trie()
-        .decode_ext(&[logprobs.token], include_special);
+    let mut completion_bytes = if this.response_token_is_hidden(logprobs.token) {
+        Vec::new()
+    } else {
+        tok_env
+            .tok_trie()
+            .decode_ext(&[logprobs.token], include_special)
+    };
+    if !matches!(is_done, Some(StopReason::Eos | StopReason::StopTok(_))) {
+        seq.observe_reasoning_token(
+            &completion_bytes,
+            tok_env.tok_trie().is_special_token(logprobs.token),
+        );
+    }
     if include_special {
         let guard = seq
             .special_text_guard
@@ -255,8 +265,9 @@ pub(crate) async fn finish_or_add_toks_to_seq(
             .as_mut()
             .and_then(|state| state.maybe_activate_continuation_grammar(text.as_deref()));
 
-        if let Some(grm) = grm {
+        if let Some(mut grm) = grm {
             if let Some(ref factory) = metadata.llg_factory {
+                crate::tools::specialize_tool_call_grammar(&mut grm, factory.tok_env().tok_trie());
                 match crate::pipeline::llg::constraint_from_llg_grammar(factory, grm) {
                     Ok(matcher) => {
                         tracing::debug!("Activated tool call grammar");
@@ -277,7 +288,10 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     }
 
     if is_done.is_some() {
+        this.finalize_response(seq)?;
         seq.flush_stop_pending_bytes();
+    } else if seq.get_mut_group().is_streaming {
+        this.prepare_streaming_response(seq)?;
     }
 
     // Handle streaming requests
@@ -318,7 +332,14 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                 Ok(Some(seq.get_final_delta()))
             } else {
                 seq.get_delta()
-            };
+            }
+            .map(|delta| {
+                if seq.generated_audio().is_some() {
+                    Some(delta.unwrap_or_default())
+                } else {
+                    delta
+                }
+            });
             if let Some(mut delta) = crate::handle_seq_error_stateaware_ok!(delta_result, seq) {
                 if seq.get_mut_group().is_chat {
                     let has_external_reasoning_parser = seq.reasoning_mode().is_some();
@@ -386,6 +407,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                     role: "assistant".to_string(),
                                     tool_calls: None,
                                     reasoning_content: None,
+                                    audio: None,
                                 },
                                 index: seq.get_response_index(),
                                 finish_reason: if idx + 1 == emission_count {
@@ -410,6 +432,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                         role: "assistant".to_string(),
                                         tool_calls: None,
                                         reasoning_content: None,
+                                        audio: None,
                                     },
                                     index: seq.get_response_index(),
                                     finish_reason: None,
@@ -418,12 +441,33 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                 });
                             }
                         }
+                        let generated_audio = seq.take_generated_audio().map(|mut audio| {
+                            if is_done.is_some()
+                                && seq.audio_output().is_some_and(|output| {
+                                    output.mode == crate::ChatAudioMode::TextAudio
+                                })
+                            {
+                                audio.transcript = if seq.has_reasoning_state() {
+                                    Some(seq.get_response_content().unwrap_or_default())
+                                } else {
+                                    Some(seq.completion_text())
+                                };
+                            }
+                            audio
+                        });
+                        if seq
+                            .audio_output()
+                            .is_some_and(|output| output.mode == crate::ChatAudioMode::Audio)
+                        {
+                            content_delta = None;
+                        }
                         seq.add_streaming_chunk_choice_to_group(crate::ChunkChoice {
                             delta: crate::Delta {
                                 content: fixup_sentencepiece!(Option content_delta),
                                 role: "assistant".to_string(),
                                 tool_calls: Some(tool_calls).filter(|v| !v.is_empty()),
                                 reasoning_content: reasoning_delta,
+                                audio: generated_audio,
                             },
                             index: seq.get_response_index(),
                             finish_reason: is_done.map(|reason| reason.to_string()),
@@ -477,6 +521,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                 let usage = seq.get_mut_group().get_usage();
                 seq.get_mut_group().total_prompt_toks = 0;
                 seq.get_mut_group().total_toks = 0;
+                seq.get_mut_group().reasoning_tokens = None;
                 Some(usage)
             } else {
                 None
@@ -606,15 +651,25 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                     reason = StopReason::ToolCalls;
                 }
 
+                let audio_only = seq
+                    .audio_output()
+                    .is_some_and(|output| output.mode == crate::ChatAudioMode::Audio);
+                let audio = seq.take_generated_audio().map(|mut audio| {
+                    if !audio_only {
+                        audio.transcript = text_new.clone();
+                    }
+                    audio
+                });
                 let choice = crate::Choice {
                     finish_reason: fixup_sentencepiece!(reason),
                     stop_sequence: response_stop_sequence(Some(reason), hidden_stop.as_deref()),
                     index: seq.get_response_index(),
                     message: crate::ResponseMessage {
-                        content: text_new,
+                        content: text_new.filter(|_| !audio_only),
                         role: "assistant".to_string(),
                         tool_calls: Some(tool_calls).filter(|v| !v.is_empty()),
                         reasoning_content,
+                        audio,
                     },
                     logprobs: logprobs.map(|l| crate::Logprobs { content: Some(l) }),
                 };
@@ -801,7 +856,7 @@ async fn sample_and_add_toks_inner(
     let use_async_pool = seqs_len > 1;
     let metadata = this.get_metadata();
     let llg_factory = metadata.llg_factory.clone();
-    let max_model_len = metadata.max_seq_len;
+    let max_model_len = metadata.max_model_len;
     let eos_toks = metadata.eos_tok.clone();
 
     let sampled_vec = match try_sample_batch_cuda(&logits, seqs, &rng)? {
@@ -847,7 +902,9 @@ pub(crate) fn can_sample_batch_cuda(seqs: &[&mut Sequence]) -> bool {
     {
         let mut categorical = None;
         for seq in seqs {
-            if !matches!(&seq.recognizer, SequenceRecognizer::None) || seq.tool_call_state.is_some()
+            if seq.has_reasoning_budget()
+                || !matches!(&seq.recognizer, SequenceRecognizer::None)
+                || seq.tool_call_state.is_some()
             {
                 return false;
             }
@@ -928,7 +985,8 @@ struct CudaTokenBatchPlan {
 
 #[cfg(feature = "cuda")]
 fn cuda_token_sampling_plan(seq: &Sequence) -> Option<CudaBatchSamplingPlan> {
-    if !matches!(&seq.recognizer, SequenceRecognizer::None)
+    if seq.has_reasoning_budget()
+        || !matches!(&seq.recognizer, SequenceRecognizer::None)
         || seq.tool_call_state.is_some()
         || seq.sampling_logprob_required()
         || seq.active_staged_speculative_len() != 0
@@ -1109,7 +1167,8 @@ fn one_token_stays_within_limits(
     sequence_len: usize,
     max_model_len: usize,
 ) -> bool {
-    generated_len.saturating_add(1) < max_generation_len && sequence_len < max_model_len
+    generated_len.saturating_add(1) < max_generation_len
+        && sequence_len.saturating_add(1) < max_model_len
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -1140,7 +1199,7 @@ pub(crate) fn cuda_token_batch_will_finish(
         token_ids,
         commit_rows,
         &metadata.eos_tok,
-        metadata.max_seq_len,
+        metadata.max_model_len,
         disable_eos_stop,
     )
 }
@@ -1262,7 +1321,10 @@ fn try_sample_batch_cuda(
     let mut samplers_and_plans = Vec::with_capacity(seqs.len());
     let mut sampling_logprob_required = false;
     for seq in seqs {
-        if !matches!(&seq.recognizer, SequenceRecognizer::None) || seq.tool_call_state.is_some() {
+        if seq.has_reasoning_budget()
+            || !matches!(&seq.recognizer, SequenceRecognizer::None)
+            || seq.tool_call_state.is_some()
+        {
             return Ok(None);
         }
         let sampler = seq.sampler();
@@ -1397,6 +1459,9 @@ pub async fn sample_sequence(
     sample_speculative: bool,
     multiple_sequences: bool,
 ) -> Result<Logprobs> {
+    if let Some(token) = seq.next_reasoning_token()? {
+        return Ok(token);
+    }
     activate_required_tool_call_grammar(seq, llg_factory.as_ref(), max_model_len, false);
     let rng = seq.sampling_rng(&rng);
 
@@ -1552,7 +1617,7 @@ pub async fn sample_sequence(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use mistralrs_mcp::{Function, Tool, ToolType};
     #[cfg(feature = "cuda")]
     use rand::RngCore;
@@ -1567,7 +1632,7 @@ mod tests {
         sequence::{SeqStepType, SequenceGroup},
     };
 
-    fn terminal_test_sequence(
+    pub(crate) fn terminal_test_sequence(
         stop_tokens: Vec<u32>,
         max_len: Option<usize>,
         ignore_eos: bool,
@@ -1589,43 +1654,42 @@ mod tests {
         )
         .unwrap();
         let group = Arc::new(Mutex::new(SequenceGroup::new(1, false, true, None)));
-        Sequence::new_waiting(
-            vec![1, 2, 3],
-            "prompt".to_string(),
-            0,
-            0,
-            0,
-            tx,
+        Sequence::new_waiting(crate::sequence::SequenceInit {
+            tokens: vec![1, 2, 3],
+            prompt: "prompt".to_string(),
+            id: 0,
+            timestamp: 0,
+            layers: 0,
+            responder: tx,
             sampler,
             stop_tokens,
-            vec![],
+            stop_strings: vec![],
             max_len,
-            false,
-            false,
+            return_logprobs: false,
+            is_xlora: false,
             group,
-            0,
-            0,
-            SequenceRecognizer::None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            SeqStepType::PromptAndDecode,
-            None,
-            None,
-            None,
-            false,
+            response_index: 0,
+            creation_time: 0,
+            recognizer: SequenceRecognizer::None,
+            suffix: None,
+            prefix: None,
+            input_images: None,
+            input_audios: None,
+            input_videos: None,
+            tool_call_state: None,
+            image_gen_response_format: None,
+            sequence_stepping_type: SeqStepType::PromptAndDecode,
+            diffusion_params: None,
+            image_gen_save_file: None,
+            seq_preallocated_cache: None,
+            return_raw_logits: false,
             ignore_eos,
-            vec![],
-            None,
-        )
+            eos_tokens: vec![],
+            sampling_seed: None,
+        })
     }
 
-    fn sampled_test_sequence(seed: u64, top_k: i64, top_p: f64) -> Sequence {
+    pub(crate) fn sampled_test_sequence(seed: u64, top_k: i64, top_p: f64) -> Sequence {
         let (tx, _rx) = channel(1);
         let sampler = Sampler::new(
             Some(1.0),
@@ -1643,44 +1707,128 @@ mod tests {
         )
         .unwrap();
         let group = Arc::new(Mutex::new(SequenceGroup::new(1, false, true, None)));
-        Sequence::new_waiting(
-            vec![1, 2, 3],
-            "prompt".to_string(),
-            0,
-            0,
-            0,
-            tx,
+        Sequence::new_waiting(crate::sequence::SequenceInit {
+            tokens: vec![1, 2, 3],
+            prompt: "prompt".to_string(),
+            id: 0,
+            timestamp: 0,
+            layers: 0,
+            responder: tx,
             sampler,
-            vec![],
-            vec![],
-            None,
-            false,
-            false,
+            stop_tokens: vec![],
+            stop_strings: vec![],
+            max_len: None,
+            return_logprobs: false,
+            is_xlora: false,
             group,
-            0,
-            0,
-            SequenceRecognizer::None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            SeqStepType::PromptAndDecode,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![],
-            Some(seed),
-        )
+            response_index: 0,
+            creation_time: 0,
+            recognizer: SequenceRecognizer::None,
+            suffix: None,
+            prefix: None,
+            input_images: None,
+            input_audios: None,
+            input_videos: None,
+            tool_call_state: None,
+            image_gen_response_format: None,
+            sequence_stepping_type: SeqStepType::PromptAndDecode,
+            diffusion_params: None,
+            image_gen_save_file: None,
+            seq_preallocated_cache: None,
+            return_raw_logits: false,
+            ignore_eos: false,
+            eos_tokens: vec![],
+            sampling_seed: Some(seed),
+        })
     }
 
     fn stochastic_test_sequence(seed: u64) -> Sequence {
         sampled_test_sequence(seed, -1, 1.0)
+    }
+
+    pub(crate) fn budget_test_tokenizer(tokens: &[&str]) -> Arc<tokenizers::Tokenizer> {
+        let mut tokenizer =
+            tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        tokenizer.with_decoder(Some(tokenizers::decoders::fuse::Fuse::default()));
+        tokenizer.add_special_tokens(
+            &tokens
+                .iter()
+                .map(|&text| tokenizers::AddedToken::from(text, true))
+                .collect::<Vec<_>>(),
+        );
+        Arc::new(tokenizer)
+    }
+
+    #[test]
+    fn reasoning_budget_rejects_unknown_format() {
+        let mut seq = terminal_test_sequence(vec![], None, false);
+        assert!(seq
+            .set_reasoning_budget(1, budget_test_tokenizer(&["</think>"]))
+            .unwrap_err()
+            .to_string()
+            .contains("reasoning_max_tokens"));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn reasoning_budget_disables_unconstrained_cuda_sampling() {
+        let mut seq = terminal_test_sequence(vec![], None, false);
+        assert!(cuda_token_sampling_plan(&seq).is_some());
+        seq.enable_reasoning(crate::reasoning_parsers::TagReasoningContext::new_in_think_block());
+        seq.set_reasoning_budget(1, budget_test_tokenizer(&["</think>"]))
+            .unwrap();
+        assert!(cuda_token_sampling_plan(&seq).is_none());
+    }
+
+    #[test]
+    fn harmony_budget_transition_does_not_end_generation() {
+        use crate::reasoning_parsers::budget::{
+            HARMONY_FINAL_TRANSITION, HARMONY_NONTERMINAL_TOKENS,
+        };
+        const MODEL_LEN: usize = 1024;
+        const RETURN: &str = "<|return|>";
+        let tokenizer = budget_test_tokenizer(
+            &HARMONY_NONTERMINAL_TOKENS
+                .iter()
+                .copied()
+                .chain(["assistant", "analysis", "final", RETURN])
+                .collect::<Vec<_>>(),
+        );
+        let mut seq = terminal_test_sequence(vec![], None, false);
+        seq.enable_harmony_reasoning_budget();
+        seq.set_reasoning_budget(0, tokenizer.clone()).unwrap();
+        let eos = HARMONY_NONTERMINAL_TOKENS
+            .iter()
+            .copied()
+            .chain([RETURN])
+            .map(|text| tokenizer.token_to_id(text).unwrap())
+            .collect::<Vec<_>>();
+        for text in ["<|channel|>", "analysis", "<|message|>"] {
+            let token = tokenizer.token_to_id(text).unwrap();
+            assert_eq!(seq.is_done(token, Some(&eos), MODEL_LEN), None);
+            seq.observe_reasoning_token(text.as_bytes(), text.starts_with("<|"));
+        }
+        let mut forced = Vec::new();
+        while let Some(token) = seq.next_reasoning_token().unwrap() {
+            assert_eq!(seq.is_done(token.token, Some(&eos), MODEL_LEN), None);
+            forced.push(token.token);
+            let bytes = tokenizer.decode(&[token.token], false).unwrap();
+            seq.observe_reasoning_token(bytes.as_bytes(), bytes.starts_with("<|"));
+            seq.add_token(token, bytes.into_bytes(), None);
+        }
+        assert_eq!(
+            tokenizer.decode(&forced, false).unwrap(),
+            HARMONY_FINAL_TRANSITION
+        );
+        assert_eq!(seq.reasoning_tokens(), Some(0));
+        assert_eq!(
+            seq.is_done(
+                tokenizer.token_to_id(RETURN).unwrap(),
+                Some(&eos),
+                MODEL_LEN
+            ),
+            Some(StopReason::Eos)
+        );
     }
 
     async fn sample_test_token(
@@ -1766,20 +1914,101 @@ mod tests {
         }
     }
 
+    struct TokenizerEnv(toktrie::TokTrie);
+    impl toktrie::TokenizerEnv for TokenizerEnv {
+        fn tok_trie(&self) -> &toktrie::TokTrie {
+            &self.0
+        }
+        fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<u32> {
+            self.0.greedy_tokenize(bytes)
+        }
+        fn tokenize_is_canonical(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn inkling_required_grammar_ends_the_turn_after_the_call() {
+        use crate::tools::parsers::inkling::{
+            MESSAGE_END, MESSAGE_START, TOOL_CALL_START, TURN_END,
+        };
+        let mut tokens = (0_u8..=127).map(|byte| vec![byte]).collect::<Vec<_>>();
+        let pad = u32::try_from(tokens.len()).unwrap();
+        for marker in [
+            "<|endoftext|>",
+            MESSAGE_START,
+            MESSAGE_END,
+            TURN_END,
+            TOOL_CALL_START,
+        ] {
+            let mut bytes = vec![toktrie::TokTrie::SPECIAL_TOKEN_MARKER];
+            bytes.extend_from_slice(marker.as_bytes());
+            tokens.push(bytes);
+        }
+        let trie = toktrie::TokTrie::from(
+            &toktrie::TokRxInfo::new(u32::try_from(tokens.len()).unwrap(), pad),
+            &tokens,
+        );
+        let special = |marker: &str| trie.get_special_token(marker).unwrap();
+        let eos = [special(TURN_END)];
+        let env: toktrie::TokEnv = Arc::new(TokenizerEnv(trie.clone()));
+        let factory = Arc::new(llguidance::ParserFactory::new_simple(&env).unwrap());
+        let tools = [weather_tool()];
+        let format = Some(crate::tools::ToolCallFormat::Inkling);
+
+        let mut seq = terminal_test_sequence(vec![], Some(256), false);
+        let mut state = ToolCallState::new(ToolChoice::Required, Some(&tools), format).unwrap();
+        let mut grammar = state.maybe_force_required_grammar(0, 256, true).unwrap();
+        crate::tools::specialize_tool_call_grammar(&mut grammar, &trie);
+        let mut matcher =
+            crate::pipeline::llg::constraint_from_llg_grammar(&factory, grammar).unwrap();
+        let mut call = vec![special(MESSAGE_START)];
+        call.extend(trie.greedy_tokenize(b"get_weather"));
+        call.push(special(TOOL_CALL_START));
+        call.extend(trie.greedy_tokenize(br#"{"name":"get_weather","args":{}}"#));
+        call.push(special(MESSAGE_END));
+        for token in call {
+            matcher.consume_token(token).unwrap();
+            state.observe_token(token, &trie.decode(&[token]));
+        }
+        state.mark_grammar_active(true);
+        seq.tool_call_state = Some(state);
+        seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
+
+        let mut logits = vec![0.0; trie.vocab_size()];
+        logits[usize::from(b'a')] = 10.0;
+        let logits =
+            Tensor::from_vec(logits, (1, 1, trie.vocab_size()), &candle_core::Device::Cpu).unwrap();
+        let sampled = sample_sequence(
+            logits,
+            &mut seq,
+            false,
+            Some(&eos),
+            Some(factory),
+            1024,
+            Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(0))),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sampled.token, eos[0]);
+        assert!(matches!(seq.recognizer, SequenceRecognizer::None));
+        assert_eq!(
+            seq.is_done(sampled.token, Some(&eos), 1024),
+            Some(StopReason::Eos)
+        );
+        let mut state = seq.tool_call_state.take().unwrap();
+        state.observe_token(sampled.token, TURN_END.as_bytes());
+        let calls = state.finalize_for_response("", None, None, None).unwrap();
+        assert_eq!(calls.tool_calls.len(), 1);
+        assert_eq!(calls.tool_calls[0].function.name, "get_weather");
+    }
+
     #[tokio::test]
     async fn flint_completed_tool_grammar_allows_all_model_stop_tokens() {
-        struct TokenizerEnv(toktrie::TokTrie);
-        impl toktrie::TokenizerEnv for TokenizerEnv {
-            fn tok_trie(&self) -> &toktrie::TokTrie {
-                &self.0
-            }
-            fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<u32> {
-                self.0.greedy_tokenize(bytes)
-            }
-            fn tokenize_is_canonical(&self) -> bool {
-                false
-            }
-        }
         let mut tokens = (0_u8..=127).map(|byte| vec![byte]).collect::<Vec<_>>();
         let eos = u32::try_from(tokens.len()).unwrap();
         for marker in [
@@ -1818,7 +2047,7 @@ mod tests {
                     Some(crate::tools::ToolCallFormat::Flint),
                     &tools,
                 );
-                crate::tools::specialize_required_tool_call_grammar(&mut grammar, &trie);
+                crate::tools::specialize_tool_call_grammar(&mut grammar, &trie);
                 let mut matcher =
                     crate::pipeline::llg::constraint_from_llg_grammar(&factory, grammar).unwrap();
                 let mut call = vec![trie.get_special_token("<tool_call>").unwrap()];
@@ -1973,7 +2202,14 @@ mod tests {
     fn lookahead_stops_before_known_length_boundaries() {
         assert!(one_token_stays_within_limits(4, 8, 12, 16));
         assert!(!one_token_stays_within_limits(7, 8, 12, 16));
-        assert!(!one_token_stays_within_limits(4, 8, 16, 16));
+        assert!(!one_token_stays_within_limits(4, 8, 15, 16));
+    }
+
+    #[test]
+    fn model_length_stop_keeps_prompt_plus_output_within_limit() {
+        let seq = terminal_test_sequence(vec![], None, false);
+        assert_eq!(seq.is_done(7, None, 5), None);
+        assert_eq!(seq.is_done(7, None, 4), Some(StopReason::ModelLength(4)));
     }
 
     #[test]

@@ -27,12 +27,12 @@ use crate::utils::{slice_ptr_mut_on_stream, slice_ptr_on_stream};
 
 use super::tune::{config, cutile_error, tune, Bucket, Prepared, Space, TuneMode, TuneRequest};
 
-use super::{
-    catch_cutile_panic, context, device_compute_capability, device_supported, jit_available,
-};
+use super::{catch_cutile_panic, context, device_supported, jit_available};
 
 pub const CUTILE_ROUTED_LORA_MAX_RANK: usize = 128;
 
+// Tile IR documents num_cta_in_cga hints only for Blackwell (sm_100/sm_120) targets.
+const CLUSTER_HINT_MIN_COMPUTE_MAJOR: i32 = 10;
 const MIN_BLOCK_R: usize = 16;
 const TARGET_CTA_PER_SM: usize = 2;
 const MAX_N_AXIS_GROUPS: usize = 8;
@@ -591,6 +591,7 @@ pub enum CutileRoutedLoraUnsupported {
     IndexRange,
     AutotuneFailed,
     LaunchFailed,
+    CaptureUnprepared,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -779,20 +780,6 @@ fn cached_bucket_config(key: CutileRoutedLoraTuningKey) -> Option<CutileRoutedLo
         .filter(|config| valid_config(key, *config))
 }
 
-fn multiprocessor_count(dev: &CudaDevice) -> usize {
-    use candle_core::cuda::cudarc::driver::{result, sys};
-
-    let cu_device = dev.cuda_stream().context().cu_device();
-    unsafe {
-        result::device::get_attribute(
-            cu_device,
-            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-        )
-    }
-    .unwrap_or(1)
-    .max(1) as usize
-}
-
 fn tuning_key(
     dev: &CudaDevice,
     metadata: RoutedLoraMetadataLayout,
@@ -800,13 +787,13 @@ fn tuning_key(
     max_rank_stride: usize,
     addresses: KernelAddresses,
 ) -> CutileRoutedLoraTuningKey {
-    let (compute_major, compute_minor) = device_compute_capability(dev);
+    let info = crate::cuda_device::cuda_device_info(dev);
     CutileRoutedLoraTuningKey {
         device: CutileRoutedLoraDeviceKey {
             ordinal: dev.cuda_stream().context().ordinal(),
-            compute_major,
-            compute_minor,
-            multiprocessors: multiprocessor_count(dev),
+            compute_major: info.major,
+            compute_minor: info.minor,
+            multiprocessors: info.sms,
         },
         shape: CutileRoutedLoraShapeKey {
             top_k: metadata.top_k(),
@@ -890,7 +877,7 @@ fn valid_config(key: CutileRoutedLoraTuningKey, config: CutileRoutedLoraConfig) 
         return false;
     }
     if config.optimization_hint == CutileRoutedLoraOptimizationHint::Cluster2 {
-        key.device.compute_major >= 12 && grid_x.is_multiple_of(2)
+        key.device.compute_major >= CLUSTER_HINT_MIN_COMPUTE_MAJOR && grid_x.is_multiple_of(2)
     } else {
         true
     }
@@ -1127,6 +1114,16 @@ fn prepared_key(
         tuning,
         pointer_divisors: pointer_divisors(addresses, launch),
     }
+}
+
+// Preparing a config launches into scratch and synchronizes, which a capture cannot record.
+fn capture_ready(
+    key: CutileRoutedLoraTuningKey,
+    addresses: KernelAddresses,
+    launch: CutileRoutedLoraLaunch,
+) -> bool {
+    let cached = config_cache().lock().unwrap().get(&key).copied();
+    cached.is_some_and(|config| prepared_config(prepared_key(key, addresses, launch), config))
 }
 
 fn scratch_output_offset(base: u64, output: u64) -> Option<usize> {
@@ -1561,6 +1558,11 @@ unsafe fn try_cutile_routed_lora_with_addresses(
     if let Some(failure) = failed_keys().lock().unwrap().get(&key).copied() {
         return cached_failure_result(failure);
     }
+    if crate::cuda_memory::stream_capturing(dev) && !capture_ready(key, addresses, launch) {
+        return Ok(CutileRoutedLoraStatus::Unsupported(
+            CutileRoutedLoraUnsupported::CaptureUnprepared,
+        ));
+    }
     let config = match autotune_config(dev, layout, key, addresses, launch) {
         Ok(config) => config,
         Err(failure) => {
@@ -1655,7 +1657,7 @@ pub unsafe fn try_cutile_routed_lora(
 pub unsafe fn try_cutile_routed_lora_no_sort(
     dev: &CudaDevice,
     layout: RoutedLoraMetadataLayout,
-    token_adapter_slots: Option<&CudaSlice<u32>>,
+    token_adapter_slots: Option<(&CudaSlice<u32>, usize)>,
     topk_expert_ids: &CudaSlice<u32>,
     topk_expert_ids_offset: usize,
     weights: &RoutedLoraCudaWeightTable,
@@ -1670,7 +1672,11 @@ pub unsafe fn try_cutile_routed_lora_no_sort(
             "null cuTile routed LoRA token slots require one adapter descriptor slot"
         );
     }
-    if token_adapter_slots.is_some_and(|slots| slots.len() < layout.num_tokens()) {
+    if token_adapter_slots.is_some_and(|(slots, offset)| {
+        offset
+            .checked_add(layout.num_tokens())
+            .is_none_or(|end| end > slots.len())
+    }) {
         candle_core::bail!("cuTile routed LoRA token slot buffer is too small");
     }
     if topk_expert_ids_offset
@@ -1682,7 +1688,7 @@ pub unsafe fn try_cutile_routed_lora_no_sort(
 
     let ordinal = dev.cuda_stream().context().ordinal();
     if weights.descriptors().ordinal() != ordinal
-        || token_adapter_slots.is_some_and(|slots| slots.ordinal() != ordinal)
+        || token_adapter_slots.is_some_and(|(slots, _)| slots.ordinal() != ordinal)
         || topk_expert_ids.ordinal() != ordinal
     {
         candle_core::bail!("cuTile routed LoRA no-sort inputs are on a different CUDA device");
@@ -1697,8 +1703,8 @@ pub unsafe fn try_cutile_routed_lora_no_sort(
     let (topk_address, topk_guard) =
         slice_ptr_on_stream(topk_expert_ids, topk_expert_ids_offset, &stream);
     let (token_slots_address, token_slots_guard) = match token_adapter_slots {
-        Some(slots) => {
-            let (address, guard) = slice_ptr_on_stream(slots, 0, &stream);
+        Some((slots, offset)) => {
+            let (address, guard) = slice_ptr_on_stream(slots, offset, &stream);
             (address, Some(guard))
         }
         None => (0, None),

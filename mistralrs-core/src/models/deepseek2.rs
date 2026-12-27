@@ -928,7 +928,7 @@ impl DeepSeekV2 {
                 } else {
                     cfg.v_head_dim
                 },
-                #[cfg(all(feature = "cuda", target_family = "unix"))]
+                #[cfg(cuda_unix)]
                 kv_cache_layout: if matches!(
                     attention_mechanism,
                     AttentionImplementation::PagedAttention
@@ -940,7 +940,7 @@ impl DeepSeekV2 {
                 } else {
                     crate::paged_attention::KvCacheLayout::Standard
                 },
-                #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+                #[cfg(not(cuda_unix))]
                 kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
             },
             mapper,
@@ -948,7 +948,9 @@ impl DeepSeekV2 {
     }
 
     pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let mut xs = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
+        let mut xs = self
+            .embed_tokens
+            .embedding_forward(input_ids, self.dtype.into())?;
         let cache = &mut self.cache.normal().0;
         let mask_cache = ctx.mask_cache(cache);
         let attention_mask = CausalMasker.make_causal_mask(

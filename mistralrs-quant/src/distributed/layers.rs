@@ -4,22 +4,18 @@ use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::Linear;
 
 use crate::{
-    blockwise_fp8::{
-        blockwise_fp8_module_kind, blockwise_fp8_moe, scale_shard_from_weight_shard,
-        BlockwiseFp8ModuleKind,
-    },
-    distributed,
-    gptq::gptq_linear,
-    lora::maybe_wrap_dynamic_lora_with_key,
-    make_dummy_or_error, maybe_wrap_dynamic_lora, should_apply_immediate_isq,
-    utils::isq::apply_immediate_isq_sharded,
-    ActivationQuantizationScheme, ActivationScaleLayout, AfqLayer, BlockwiseFP8Linear, BnbLinear,
+    blockwise_fp8::blockwise_fp8_moe, distributed, gptq::gptq_linear,
+    lora::maybe_wrap_dynamic_lora_with_key, make_dummy_or_error, maybe_wrap_dynamic_lora,
+    should_apply_immediate_isq, utils::isq::apply_immediate_isq_sharded, AfqLayer, BnbLinear,
     DistributedKind, LoraLinearSpec, LoraSiteKey, MXFP4Layer, QuantMethod, QuantMethodConfig,
     QuantizeOntoGuard, QuantizedActivation, QuantizedConfig, QuantizedSerde, Shard,
     ShardedVarBuilder, UnquantLinear,
 };
 
-use super::Comm;
+use super::{
+    packing::{load_packed_weights, PackRequest},
+    Comm,
+};
 
 fn shard(dim: usize, rank: usize, world_size: usize) -> Shard {
     Shard::Simple {
@@ -63,12 +59,6 @@ fn load_weight_source_dense(
         None
     };
     Ok(Some((weight, bias)))
-}
-
-struct PackedWeights {
-    packed: Arc<dyn QuantMethod>,
-    constituents: Vec<Arc<dyn QuantMethod>>,
-    rows: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,14 +134,14 @@ impl PackedOutputLayout {
         })
     }
 
-    fn is_identity(&self) -> bool {
+    pub(crate) fn is_identity(&self) -> bool {
         self.runtime_to_canonical
             .iter()
             .enumerate()
             .all(|(runtime, &canonical)| runtime == canonical)
     }
 
-    fn local_runtime_to_canonical(
+    pub(crate) fn local_runtime_to_canonical(
         &self,
         out_dim: usize,
         shard: Shard,
@@ -205,7 +195,19 @@ impl PackedOutputLayout {
     }
 }
 
-fn select_rows(tensor: &Tensor, rows: &[usize]) -> Result<Tensor> {
+pub(crate) fn select_rows(tensor: &Tensor, rows: &[usize]) -> Result<Tensor> {
+    // CUDA index_select has no FP8 kernel, so gather FP8 rows as contiguous runs instead.
+    if tensor.dtype() == DType::F8E4M3 {
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for end in 1..=rows.len() {
+            if end == rows.len() || rows[end] != rows[end - 1] + 1 {
+                runs.push(tensor.narrow(0, rows[start], end - start)?);
+                start = end;
+            }
+        }
+        return Tensor::cat(&runs, 0);
+    }
     let indices = rows
         .iter()
         .map(|&row| u32::try_from(row).map_err(candle_core::Error::wrap))
@@ -215,14 +217,14 @@ fn select_rows(tensor: &Tensor, rows: &[usize]) -> Result<Tensor> {
 }
 
 #[derive(Debug)]
-struct RuntimeOutputLinear {
+pub(crate) struct RuntimeOutputLinear {
     inner: Arc<dyn QuantMethod>,
     runtime_to_canonical: Arc<[usize]>,
     canonical_to_runtime: Arc<[usize]>,
 }
 
 impl RuntimeOutputLinear {
-    fn wrap(
+    pub(crate) fn wrap(
         inner: Arc<dyn QuantMethod>,
         runtime_to_canonical: Option<Arc<[usize]>>,
     ) -> Arc<dyn QuantMethod> {
@@ -249,11 +251,14 @@ impl RuntimeOutputLinear {
     }
 }
 
-impl QuantMethod for RuntimeOutputLinear {
-    #[cfg(feature = "metal")]
-    fn prepare_metal_kernels(&self, activation_dtype: DType) -> Result<()> {
-        self.inner.prepare_metal_kernels(activation_dtype)
+impl RuntimeOutputLinear {
+    fn inner_layer(&self) -> Option<&dyn QuantMethod> {
+        Some(&*self.inner)
     }
+}
+
+impl QuantMethod for RuntimeOutputLinear {
+    crate::forward_quant_hooks!(meta, activation, output, weights, group: Self::inner_layer);
 
     fn new(_method: QuantMethodConfig) -> Result<Self>
     where
@@ -272,81 +277,6 @@ impl QuantMethod for RuntimeOutputLinear {
 
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
         self.inner.gather_forward_raw(a, indices)
-    }
-
-    fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
-        self.inner.get_qtensor()
-    }
-
-    #[cfg(all(feature = "cuda", has_marlin_kernels))]
-    fn prepare_gguf_affine_raw(
-        &self,
-        flat_batch: usize,
-        dtype: DType,
-        device: &Device,
-    ) -> Result<bool> {
-        self.inner
-            .prepare_gguf_affine_raw(flat_batch, dtype, device)
-    }
-
-    #[cfg(all(feature = "cuda", has_marlin_kernels))]
-    fn try_gguf_affine_forward_raw(&self, a: &Tensor) -> Result<Option<Tensor>> {
-        self.inner.try_gguf_affine_forward_raw(a)
-    }
-
-    fn afq_inner(&self) -> Option<crate::AfqInner> {
-        self.inner.afq_inner()
-    }
-
-    fn activation_quantization_scheme(&self) -> Option<ActivationQuantizationScheme> {
-        self.inner.activation_quantization_scheme()
-    }
-
-    fn activation_quantization_scheme_for(
-        &self,
-        a: &Tensor,
-    ) -> Option<ActivationQuantizationScheme> {
-        self.inner.activation_quantization_scheme_for(a)
-    }
-
-    fn preferred_activation_scale_layout_for(&self, a: &Tensor) -> Option<ActivationScaleLayout> {
-        self.inner.preferred_activation_scale_layout_for(a)
-    }
-
-    fn nvfp4_input_calibration(&self) -> Option<crate::Nvfp4InputCalibration<'_>> {
-        self.inner.nvfp4_input_calibration()
-    }
-
-    fn activation_quantization_global_scale(&self) -> Option<f32> {
-        self.inner.activation_quantization_global_scale()
-    }
-
-    fn quantize_activation(&self, a: &Tensor) -> Result<QuantizedActivation> {
-        self.inner.quantize_activation(a)
-    }
-
-    fn try_quantize_glu(
-        &self,
-        gate: &Tensor,
-        value: &Tensor,
-        activation: crate::GluActivationType,
-    ) -> Result<Option<QuantizedActivation>> {
-        self.inner.try_quantize_glu(gate, value, activation)
-    }
-
-    fn forward_quantized(&self, a: &QuantizedActivation) -> Result<Tensor> {
-        self.inner.forward_quantized(a)
-    }
-
-    #[cfg(feature = "cuda")]
-    fn try_forward_fused_split_glu(
-        &self,
-        input: &Tensor,
-        split_size: usize,
-        activation: crate::GluActivationType,
-    ) -> Result<Option<Tensor>> {
-        self.inner
-            .try_forward_fused_split_glu(input, split_size, activation)
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
@@ -400,22 +330,6 @@ impl QuantMethod for RuntimeOutputLinear {
     fn has_bias(&self) -> bool {
         self.inner.has_bias()
     }
-
-    fn begin_track_stats(&self) -> Result<()> {
-        self.inner.begin_track_stats()
-    }
-
-    fn end_track_stats(&self) -> Result<Tensor> {
-        self.inner.end_track_stats()
-    }
-
-    fn stats_snapshot(&self) -> Option<(usize, usize)> {
-        self.inner.stats_snapshot()
-    }
-
-    fn process_routed_stats(&self, x: &Tensor, ids: &Tensor) -> Result<()> {
-        self.inner.process_routed_stats(x, ids)
-    }
 }
 
 impl QuantizedSerde for RuntimeOutputLinear {
@@ -425,332 +339,6 @@ impl QuantizedSerde for RuntimeOutputLinear {
 
     fn isq_serde_supported(&self) -> bool {
         false
-    }
-}
-
-enum PackedWeightKind {
-    Unquantized,
-    BlockwiseFp8 {
-        block_size: [usize; 2],
-        activation_scheme: Option<crate::Fp8ActivationScheme>,
-    },
-}
-
-fn load_packed_weights(
-    in_dim: usize,
-    out_dims: &[usize],
-    names: &[&str],
-    config: &Option<QuantizedConfig>,
-    shards: &[Shard],
-    output_layouts: &[PackedOutputLayout],
-    vb: ShardedVarBuilder,
-) -> Result<Option<PackedWeights>> {
-    if out_dims.is_empty()
-        || out_dims.len() != names.len()
-        || names.len() != shards.len()
-        || names.len() != output_layouts.len()
-    {
-        candle_core::bail!(
-            "packed projection requires matching nonempty output dimensions, names, and shards"
-        );
-    }
-    if crate::get_immediate_isq().is_some() {
-        return Ok(None);
-    }
-
-    let builders = names.iter().map(|name| vb.pp(name)).collect::<Vec<_>>();
-    if builders
-        .iter()
-        .any(|builder| should_apply_immediate_isq(builder) || builder.weight_source().is_some())
-    {
-        return Ok(None);
-    }
-    if let Some(
-        config @ (QuantizedConfig::ModelOpt { .. } | QuantizedConfig::CompressedTensors { .. }),
-    ) = config
-    {
-        if output_layouts.iter().any(|layout| !layout.is_identity()) {
-            return Ok(None);
-        }
-        let mut specs = Vec::with_capacity(builders.len());
-        for (((builder, &out_dim), &shard), layout) in builders
-            .iter()
-            .zip(out_dims)
-            .zip(shards)
-            .zip(output_layouts)
-        {
-            layout.local_runtime_to_canonical(out_dim, shard)?;
-            let Some(crate::CheckpointLinearSpec::Nvfp4(spec)) =
-                config.resolve_checkpoint(&builder.prefix())?
-            else {
-                return Ok(None);
-            };
-            if !builder.contains_tensor(spec.scale_names.weight) {
-                return Ok(None);
-            }
-            specs.push(spec);
-        }
-        let layers = builders
-            .iter()
-            .zip(out_dims)
-            .zip(shards)
-            .zip(specs)
-            .map(|(((builder, &out_dim), &shard), spec)| {
-                crate::Nvfp4Layer::load(in_dim, out_dim, spec, false, shard, builder.clone())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(
-            crate::Nvfp4Layer::merge(layers)?.map(|group| PackedWeights {
-                packed: group.packed,
-                constituents: group.constituents,
-                rows: group.rows_per_rank,
-            }),
-        );
-    }
-    if builders
-        .iter()
-        .any(|builder| !builder.contains_tensor("weight"))
-    {
-        return Ok(None);
-    }
-
-    let kind = match config {
-        None => PackedWeightKind::Unquantized,
-        Some(
-            config @ QuantizedConfig::Fp8 {
-                weight_block_size, ..
-            },
-        ) => {
-            let Some(weight_block_size) = weight_block_size else {
-                return Ok(None);
-            };
-            if builders
-                .iter()
-                .any(|builder| builder.contains_tensor("weight_scale"))
-            {
-                return Ok(None);
-            }
-            let module_kinds = builders
-                .iter()
-                .map(|builder| blockwise_fp8_module_kind(config, builder))
-                .collect::<Result<Vec<_>>>()?;
-            let Some(&first) = module_kinds.first() else {
-                unreachable!()
-            };
-            if first == BlockwiseFp8ModuleKind::Missing
-                || module_kinds.iter().any(|kind| *kind != first)
-            {
-                return Ok(None);
-            }
-            match first {
-                BlockwiseFp8ModuleKind::Missing => unreachable!(),
-                BlockwiseFp8ModuleKind::Unquantized => PackedWeightKind::Unquantized,
-                BlockwiseFp8ModuleKind::Quantized => {
-                    if vb.device().is_metal() {
-                        return Ok(None);
-                    }
-                    let QuantizedConfig::Fp8 {
-                        activation_scheme,
-                        fmt,
-                        ..
-                    } = config
-                    else {
-                        unreachable!()
-                    };
-                    let [row_block, col_block]: [usize; 2] = weight_block_size
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| {
-                            candle_core::Error::msg(format!(
-                                "expected FP8 weight block size with two dimensions, got {weight_block_size:?}"
-                            ))
-                        })?;
-                    if row_block == 0 || col_block == 0 {
-                        candle_core::bail!(
-                            "expected nonzero FP8 weight block dimensions, got {weight_block_size:?}"
-                        );
-                    }
-                    crate::fp8_config::validate_e4m3(fmt.as_deref())
-                        .map_err(candle_core::Error::msg)?;
-                    PackedWeightKind::BlockwiseFp8 {
-                        block_size: [row_block, col_block],
-                        activation_scheme: *activation_scheme,
-                    }
-                }
-            }
-        }
-        Some(_) => return Ok(None),
-    };
-
-    match kind {
-        PackedWeightKind::Unquantized => {
-            let parts = builders
-                .iter()
-                .zip(out_dims)
-                .zip(shards)
-                .zip(output_layouts)
-                .map(|(((builder, &out_dim), &shard), layout)| {
-                    let weight = builder.get_with_hints((out_dim, in_dim), "weight", shard)?;
-                    let output_map = layout.local_runtime_to_canonical(out_dim, shard)?;
-                    let weight = match &output_map {
-                        Some(output_map) => select_rows(&weight, output_map)?,
-                        None => weight,
-                    };
-                    Ok((weight, output_map))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let rows = parts
-                .iter()
-                .map(|(part, _)| part.dim(0))
-                .collect::<Result<Vec<_>>>()?;
-            let packed_weight =
-                Tensor::cat(&parts.iter().map(|(part, _)| part).collect::<Vec<_>>(), 0)?;
-            let packed = Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
-                Linear::new(packed_weight.clone(), None),
-            ))?) as Arc<dyn QuantMethod>;
-            let mut constituents = Vec::with_capacity(parts.len());
-            let mut offset = 0;
-            for (&rows, (_, output_map)) in rows.iter().zip(parts) {
-                let weight = packed_weight.narrow(0, offset, rows)?;
-                let weight = Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
-                    Linear::new(weight, None),
-                ))?) as Arc<dyn QuantMethod>;
-                constituents.push(RuntimeOutputLinear::wrap(weight, output_map));
-                offset += rows;
-            }
-            Ok(Some(PackedWeights {
-                packed,
-                constituents,
-                rows,
-            }))
-        }
-        PackedWeightKind::BlockwiseFp8 {
-            block_size,
-            activation_scheme,
-        } => {
-            let mut weights = Vec::with_capacity(builders.len());
-            let mut scales = Vec::with_capacity(builders.len());
-            let mut rows = Vec::with_capacity(builders.len());
-            let mut output_maps = Vec::with_capacity(builders.len());
-            for ((((builder, &out_dim), &shard), name), layout) in builders
-                .iter()
-                .zip(out_dims)
-                .zip(shards)
-                .zip(names)
-                .zip(output_layouts)
-            {
-                let scale_shard =
-                    scale_shard_from_weight_shard([out_dim, in_dim], block_size, shard)?;
-                let weight = builder.get_with_hints_dtype(
-                    (out_dim, in_dim),
-                    "weight",
-                    shard,
-                    DType::F8E4M3,
-                )?;
-                let local_rows = weight.dim(0)?;
-                if !local_rows.is_multiple_of(block_size[0]) {
-                    tracing::debug!(
-                        projection = *name,
-                        rows = local_rows,
-                        block_rows = block_size[0],
-                        "Skipping FP8 projection packing because an output boundary is not block aligned"
-                    );
-                    return Ok(None);
-                }
-                let scale = builder.get_with_hints_dtype(
-                    (
-                        out_dim.div_ceil(block_size[0]),
-                        in_dim.div_ceil(block_size[1]),
-                    ),
-                    "weight_scale_inv",
-                    scale_shard,
-                    DType::F32,
-                )?;
-                if scale.dim(0)? != local_rows / block_size[0] {
-                    candle_core::bail!(
-                        "FP8 projection `{}` has {} local scale rows for {local_rows} weight rows and block size {}",
-                        builder.prefix(),
-                        scale.dim(0)?,
-                        block_size[0]
-                    );
-                }
-                let output_map = layout.local_runtime_to_canonical(out_dim, shard)?;
-                let (weight, scale) = if let Some(output_map) = &output_map {
-                    let mut block_rows = Vec::with_capacity(local_rows / block_size[0]);
-                    for runtime_block in 0..local_rows / block_size[0] {
-                        let runtime_start = runtime_block * block_size[0];
-                        let canonical_start = output_map[runtime_start];
-                        if !canonical_start.is_multiple_of(block_size[0])
-                            || output_map[runtime_start..runtime_start + block_size[0]]
-                                .iter()
-                                .enumerate()
-                                .any(|(offset, &canonical)| canonical != canonical_start + offset)
-                        {
-                            tracing::debug!(
-                                projection = *name,
-                                block_rows = block_size[0],
-                                "Skipping FP8 projection packing because its output layout splits scale blocks"
-                            );
-                            return Ok(None);
-                        }
-                        block_rows.push(canonical_start / block_size[0]);
-                    }
-                    let weight_parts = block_rows
-                        .iter()
-                        .map(|&block| weight.narrow(0, block * block_size[0], block_size[0]))
-                        .collect::<Result<Vec<_>>>()?;
-                    let scale_parts = block_rows
-                        .iter()
-                        .map(|&block| scale.narrow(0, block, 1))
-                        .collect::<Result<Vec<_>>>()?;
-                    (
-                        Tensor::cat(&weight_parts.iter().collect::<Vec<_>>(), 0)?,
-                        Tensor::cat(&scale_parts.iter().collect::<Vec<_>>(), 0)?,
-                    )
-                } else {
-                    (weight, scale)
-                };
-                rows.push(local_rows);
-                weights.push(weight);
-                scales.push(scale);
-                output_maps.push(output_map);
-            }
-
-            let packed_weight = Tensor::cat(&weights.iter().collect::<Vec<_>>(), 0)?;
-            let packed_scales = Tensor::cat(&scales.iter().collect::<Vec<_>>(), 0)?;
-            let make_layer =
-                |weight: Tensor, weight_scale_inv: Tensor| -> Result<Arc<dyn QuantMethod>> {
-                    Ok(Arc::new(BlockwiseFP8Linear::new(
-                        QuantMethodConfig::BlockwiseFP8 {
-                            weight,
-                            weight_scale_inv,
-                            bias: None,
-                            dequant_dtype: vb.dtype(),
-                            weight_block_size: block_size.to_vec(),
-                            activation_scheme,
-                        },
-                    )?))
-                };
-            let packed = make_layer(packed_weight.clone(), packed_scales.clone())?;
-            let mut constituents = Vec::with_capacity(rows.len());
-            let mut weight_offset = 0;
-            let mut scale_offset = 0;
-            for (&rows, output_map) in rows.iter().zip(output_maps) {
-                let scale_rows = rows / block_size[0];
-                let layer = make_layer(
-                    packed_weight.narrow(0, weight_offset, rows)?,
-                    packed_scales.narrow(0, scale_offset, scale_rows)?,
-                )?;
-                constituents.push(RuntimeOutputLinear::wrap(layer, output_map));
-                weight_offset += rows;
-                scale_offset += scale_rows;
-            }
-            Ok(Some(PackedWeights {
-                packed,
-                constituents,
-                rows,
-            }))
-        }
     }
 }
 
@@ -1026,10 +614,43 @@ impl RowParallelLayer {
     }
 }
 
+impl RowParallelLayer {
+    fn weight_layer(&self) -> Option<&dyn QuantMethod> {
+        Some(&*self.weight)
+    }
+
+    fn transparent_layer(&self) -> Option<&dyn QuantMethod> {
+        (self.all_reduce.is_noop() && self.bias.is_none()).then_some(&*self.weight)
+    }
+
+    fn reduce_output(&self, mut xs: Tensor) -> Result<Tensor> {
+        if !self.all_reduce.is_noop() {
+            xs = self.all_reduce.sum_all_reduce(&xs.contiguous()?)?;
+        }
+        match &self.bias {
+            Some(bias) => xs.broadcast_add(bias),
+            None => Ok(xs),
+        }
+    }
+}
+
 impl QuantMethod for RowParallelLayer {
-    #[cfg(feature = "metal")]
-    fn prepare_metal_kernels(&self, activation_dtype: DType) -> Result<()> {
-        self.weight.prepare_metal_kernels(activation_dtype)
+    crate::forward_quant_hooks!(meta, activation: Self::weight_layer);
+    crate::forward_quant_hooks!(weights, group: Self::transparent_layer);
+
+    fn forward_quantized(&self, a: &QuantizedActivation) -> Result<Tensor> {
+        self.reduce_output(self.weight.forward_quantized(a)?)
+    }
+
+    fn forward_glu(
+        &self,
+        input: crate::GluInput<'_>,
+        activation: crate::GluActivationType,
+    ) -> Result<Option<Tensor>> {
+        self.weight
+            .forward_glu(input, activation)?
+            .map(|output| self.reduce_output(output))
+            .transpose()
     }
 
     fn new(_method: QuantMethodConfig) -> Result<Self>
@@ -1072,92 +693,6 @@ impl QuantMethod for RowParallelLayer {
         self.weight.plan_isq(request)
     }
 
-    fn begin_track_stats(&self) -> Result<()> {
-        self.weight.begin_track_stats()
-    }
-
-    fn stats_snapshot(&self) -> Option<(usize, usize)> {
-        self.weight.stats_snapshot()
-    }
-
-    fn process_routed_stats(&self, x: &Tensor, ids: &Tensor) -> Result<()> {
-        self.weight.process_routed_stats(x, ids)
-    }
-
-    fn end_track_stats(&self) -> Result<Tensor> {
-        self.weight.end_track_stats()
-    }
-
-    fn activation_quantization_scheme(&self) -> Option<ActivationQuantizationScheme> {
-        self.weight.activation_quantization_scheme()
-    }
-
-    fn activation_quantization_scheme_for(
-        &self,
-        a: &Tensor,
-    ) -> Option<ActivationQuantizationScheme> {
-        self.weight.activation_quantization_scheme_for(a)
-    }
-
-    fn preferred_activation_scale_layout_for(&self, a: &Tensor) -> Option<ActivationScaleLayout> {
-        self.weight.preferred_activation_scale_layout_for(a)
-    }
-
-    fn nvfp4_input_calibration(&self) -> Option<crate::Nvfp4InputCalibration<'_>> {
-        self.weight.nvfp4_input_calibration()
-    }
-
-    fn activation_quantization_global_scale(&self) -> Option<f32> {
-        self.weight.activation_quantization_global_scale()
-    }
-
-    fn quantize_activation(&self, a: &Tensor) -> Result<QuantizedActivation> {
-        self.weight.quantize_activation(a)
-    }
-
-    fn try_quantize_glu(
-        &self,
-        gate: &Tensor,
-        value: &Tensor,
-        activation: crate::GluActivationType,
-    ) -> Result<Option<QuantizedActivation>> {
-        self.weight.try_quantize_glu(gate, value, activation)
-    }
-
-    fn forward_quantized(&self, a: &QuantizedActivation) -> Result<Tensor> {
-        let mut xs = self.weight.forward_quantized(a)?;
-        if !self.all_reduce.is_noop() {
-            let xs_contiguous = xs.contiguous()?;
-            xs = self.all_reduce.sum_all_reduce(&xs_contiguous)?;
-        }
-        if let Some(bias) = &self.bias {
-            xs = xs.broadcast_add(bias)?;
-        }
-        Ok(xs)
-    }
-
-    #[cfg(feature = "cuda")]
-    fn try_forward_fused_split_glu(
-        &self,
-        input: &Tensor,
-        split_size: usize,
-        activation: crate::GluActivationType,
-    ) -> Result<Option<Tensor>> {
-        let Some(mut output) = self
-            .weight
-            .try_forward_fused_split_glu(input, split_size, activation)?
-        else {
-            return Ok(None);
-        };
-        if !self.all_reduce.is_noop() {
-            output = self.all_reduce.sum_all_reduce(&output.contiguous()?)?;
-        }
-        if let Some(bias) = &self.bias {
-            output = output.broadcast_add(bias)?;
-        }
-        Ok(Some(output))
-    }
-
     fn quantized_act_type(&self) -> Option<candle_core::DType> {
         self.weight.quantized_act_type()
     }
@@ -1180,46 +715,6 @@ impl QuantMethod for RowParallelLayer {
 
     fn has_bias(&self) -> bool {
         self.bias.is_some() || self.weight.has_bias()
-    }
-
-    fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
-        if self.all_reduce.is_noop() {
-            self.weight.get_qtensor()
-        } else {
-            None
-        }
-    }
-
-    #[cfg(all(feature = "cuda", has_marlin_kernels))]
-    fn prepare_gguf_affine_raw(
-        &self,
-        flat_batch: usize,
-        dtype: DType,
-        device: &Device,
-    ) -> Result<bool> {
-        if self.all_reduce.is_noop() {
-            self.weight
-                .prepare_gguf_affine_raw(flat_batch, dtype, device)
-        } else {
-            Ok(false)
-        }
-    }
-
-    #[cfg(all(feature = "cuda", has_marlin_kernels))]
-    fn try_gguf_affine_forward_raw(&self, a: &Tensor) -> Result<Option<Tensor>> {
-        if self.all_reduce.is_noop() {
-            self.weight.try_gguf_affine_forward_raw(a)
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn afq_inner(&self) -> Option<crate::AfqInner> {
-        if self.all_reduce.is_noop() {
-            self.weight.afq_inner()
-        } else {
-            None
-        }
     }
 
     fn apply_isq(
@@ -1600,15 +1095,15 @@ impl ColumnParallelLayer {
         let shards = (0..names.len())
             .map(|i| shards.map_or(default_shard, |shards| shards[i]))
             .collect::<Vec<_>>();
-        let Some(loaded) = load_packed_weights(
+        let Some(loaded) = load_packed_weights(&PackRequest {
             in_dim,
             out_dims,
             names,
-            config,
-            &shards,
+            shards: &shards,
             output_layouts,
-            vb.clone(),
-        )?
+            config,
+            vb: &vb,
+        })?
         else {
             return Ok(None);
         };
@@ -1641,7 +1136,7 @@ impl ColumnParallelLayer {
         Ok(Some(PackedLinear {
             packed: loaded.packed,
             constituents,
-            rows_per_rank: loaded.rows,
+            rows_per_rank: loaded.rows_per_rank,
         }))
     }
 
@@ -1705,10 +1200,40 @@ pub struct PackedLinear {
 
 pub type PackedColumnParallel = PackedLinear;
 
+impl ColumnParallelLayer {
+    fn weight_layer(&self) -> Option<&dyn QuantMethod> {
+        Some(&*self.weight)
+    }
+
+    fn transparent_layer(&self) -> Option<&dyn QuantMethod> {
+        self.bias.is_none().then_some(&*self.weight)
+    }
+
+    fn add_bias(&self, xs: Tensor) -> Result<Tensor> {
+        match &self.bias {
+            Some(bias) => xs.broadcast_add(bias),
+            None => Ok(xs),
+        }
+    }
+}
+
 impl QuantMethod for ColumnParallelLayer {
-    #[cfg(feature = "metal")]
-    fn prepare_metal_kernels(&self, activation_dtype: DType) -> Result<()> {
-        self.weight.prepare_metal_kernels(activation_dtype)
+    crate::forward_quant_hooks!(meta, activation: Self::weight_layer);
+    crate::forward_quant_hooks!(weights, group: Self::transparent_layer);
+
+    fn forward_quantized(&self, a: &QuantizedActivation) -> Result<Tensor> {
+        self.add_bias(self.weight.forward_quantized(a)?)
+    }
+
+    fn forward_glu(
+        &self,
+        input: crate::GluInput<'_>,
+        activation: crate::GluActivationType,
+    ) -> Result<Option<Tensor>> {
+        self.weight
+            .forward_glu(input, activation)?
+            .map(|output| self.add_bias(output))
+            .transpose()
     }
 
     fn new(_method: QuantMethodConfig) -> Result<Self>
@@ -1754,85 +1279,6 @@ impl QuantMethod for ColumnParallelLayer {
         self.weight.plan_isq(request)
     }
 
-    fn begin_track_stats(&self) -> Result<()> {
-        self.weight.begin_track_stats()
-    }
-
-    fn stats_snapshot(&self) -> Option<(usize, usize)> {
-        self.weight.stats_snapshot()
-    }
-
-    fn process_routed_stats(&self, x: &Tensor, ids: &Tensor) -> Result<()> {
-        self.weight.process_routed_stats(x, ids)
-    }
-
-    fn end_track_stats(&self) -> Result<Tensor> {
-        self.weight.end_track_stats()
-    }
-
-    fn activation_quantization_scheme(&self) -> Option<ActivationQuantizationScheme> {
-        self.weight.activation_quantization_scheme()
-    }
-
-    fn activation_quantization_scheme_for(
-        &self,
-        a: &Tensor,
-    ) -> Option<ActivationQuantizationScheme> {
-        self.weight.activation_quantization_scheme_for(a)
-    }
-
-    fn preferred_activation_scale_layout_for(&self, a: &Tensor) -> Option<ActivationScaleLayout> {
-        self.weight.preferred_activation_scale_layout_for(a)
-    }
-
-    fn nvfp4_input_calibration(&self) -> Option<crate::Nvfp4InputCalibration<'_>> {
-        self.weight.nvfp4_input_calibration()
-    }
-
-    fn activation_quantization_global_scale(&self) -> Option<f32> {
-        self.weight.activation_quantization_global_scale()
-    }
-
-    fn quantize_activation(&self, a: &Tensor) -> Result<QuantizedActivation> {
-        self.weight.quantize_activation(a)
-    }
-
-    fn try_quantize_glu(
-        &self,
-        gate: &Tensor,
-        value: &Tensor,
-        activation: crate::GluActivationType,
-    ) -> Result<Option<QuantizedActivation>> {
-        self.weight.try_quantize_glu(gate, value, activation)
-    }
-
-    fn forward_quantized(&self, a: &QuantizedActivation) -> Result<Tensor> {
-        let mut xs = self.weight.forward_quantized(a)?;
-        if let Some(bias) = &self.bias {
-            xs = xs.broadcast_add(bias)?;
-        }
-        Ok(xs)
-    }
-
-    #[cfg(feature = "cuda")]
-    fn try_forward_fused_split_glu(
-        &self,
-        input: &Tensor,
-        split_size: usize,
-        activation: crate::GluActivationType,
-    ) -> Result<Option<Tensor>> {
-        let Some(mut output) = self
-            .weight
-            .try_forward_fused_split_glu(input, split_size, activation)?
-        else {
-            return Ok(None);
-        };
-        if let Some(bias) = &self.bias {
-            output = output.broadcast_add(bias)?;
-        }
-        Ok(Some(output))
-    }
-
     fn quantized_act_type(&self) -> Option<candle_core::DType> {
         self.weight.quantized_act_type()
     }
@@ -1851,30 +1297,6 @@ impl QuantMethod for ColumnParallelLayer {
 
     fn has_bias(&self) -> bool {
         self.bias.is_some() || self.weight.has_bias()
-    }
-
-    fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
-        self.weight.get_qtensor()
-    }
-
-    #[cfg(all(feature = "cuda", has_marlin_kernels))]
-    fn prepare_gguf_affine_raw(
-        &self,
-        flat_batch: usize,
-        dtype: DType,
-        device: &Device,
-    ) -> Result<bool> {
-        self.weight
-            .prepare_gguf_affine_raw(flat_batch, dtype, device)
-    }
-
-    #[cfg(all(feature = "cuda", has_marlin_kernels))]
-    fn try_gguf_affine_forward_raw(&self, a: &Tensor) -> Result<Option<Tensor>> {
-        self.weight.try_gguf_affine_forward_raw(a)
-    }
-
-    fn afq_inner(&self) -> Option<crate::AfqInner> {
-        self.weight.afq_inner()
     }
 
     fn apply_isq(
@@ -2093,15 +1515,15 @@ impl ReplicatedLayer {
             .map(LoraLinearSpec::out_features)
             .collect::<Vec<_>>();
         let shards = vec![Shard::default(); names.len()];
-        let Some(loaded) = load_packed_weights(
+        let Some(loaded) = load_packed_weights(&PackRequest {
             in_dim,
-            &out_dims,
+            out_dims: &out_dims,
             names,
-            config,
-            &shards,
+            shards: &shards,
             output_layouts,
-            vb.clone(),
-        )?
+            config,
+            vb: &vb,
+        })?
         else {
             return Ok(None);
         };
@@ -2130,7 +1552,7 @@ impl ReplicatedLayer {
         Ok(Some(PackedLinear {
             packed: loaded.packed,
             constituents,
-            rows_per_rank: loaded.rows,
+            rows_per_rank: loaded.rows_per_rank,
         }))
     }
 
@@ -2280,10 +1702,17 @@ impl ReplicatedLayer {
     }
 }
 
+impl ReplicatedLayer {
+    fn inner_layer(&self) -> Option<&dyn QuantMethod> {
+        Some(&*self.0)
+    }
+}
+
 impl QuantMethod for ReplicatedLayer {
-    #[cfg(feature = "metal")]
-    fn prepare_metal_kernels(&self, activation_dtype: DType) -> Result<()> {
-        self.0.prepare_metal_kernels(activation_dtype)
+    crate::forward_quant_hooks!(meta, activation, output, weights, group: Self::inner_layer);
+
+    fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
+        self.0.gather_forward_raw(a, indices)
     }
 
     fn new(_method: QuantMethodConfig) -> Result<Self>
@@ -2297,12 +1726,8 @@ impl QuantMethod for ReplicatedLayer {
         self.0.forward_raw(a)
     }
 
-    fn embedding_forward(&self, ids: &Tensor, output_dtype: candle_core::DType) -> Result<Tensor> {
-        self.0.embedding_forward(ids, output_dtype)
-    }
-
-    fn embedding_forward_raw(&self, ids: &Tensor) -> Result<Tensor> {
-        self.0.embedding_forward_raw(ids)
+    fn embedding_forward(&self, ids: &Tensor, out: crate::EmbeddingOutput) -> Result<Tensor> {
+        self.0.embedding_forward(ids, out)
     }
 
     fn add_delta_w(&self, delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
@@ -2319,73 +1744,6 @@ impl QuantMethod for ReplicatedLayer {
 
     fn plan_isq(&self, request: &crate::IsqRequest) -> Result<crate::IsqPlanParams> {
         self.0.plan_isq(request)
-    }
-
-    fn begin_track_stats(&self) -> Result<()> {
-        self.0.begin_track_stats()
-    }
-
-    fn stats_snapshot(&self) -> Option<(usize, usize)> {
-        self.0.stats_snapshot()
-    }
-
-    fn process_routed_stats(&self, x: &Tensor, ids: &Tensor) -> Result<()> {
-        self.0.process_routed_stats(x, ids)
-    }
-
-    fn end_track_stats(&self) -> Result<Tensor> {
-        self.0.end_track_stats()
-    }
-
-    fn activation_quantization_scheme(&self) -> Option<ActivationQuantizationScheme> {
-        self.0.activation_quantization_scheme()
-    }
-
-    fn activation_quantization_scheme_for(
-        &self,
-        a: &Tensor,
-    ) -> Option<ActivationQuantizationScheme> {
-        self.0.activation_quantization_scheme_for(a)
-    }
-
-    fn preferred_activation_scale_layout_for(&self, a: &Tensor) -> Option<ActivationScaleLayout> {
-        self.0.preferred_activation_scale_layout_for(a)
-    }
-
-    fn nvfp4_input_calibration(&self) -> Option<crate::Nvfp4InputCalibration<'_>> {
-        self.0.nvfp4_input_calibration()
-    }
-
-    fn activation_quantization_global_scale(&self) -> Option<f32> {
-        self.0.activation_quantization_global_scale()
-    }
-
-    fn quantize_activation(&self, a: &Tensor) -> Result<QuantizedActivation> {
-        self.0.quantize_activation(a)
-    }
-
-    fn try_quantize_glu(
-        &self,
-        gate: &Tensor,
-        value: &Tensor,
-        activation: crate::GluActivationType,
-    ) -> Result<Option<QuantizedActivation>> {
-        self.0.try_quantize_glu(gate, value, activation)
-    }
-
-    fn forward_quantized(&self, a: &QuantizedActivation) -> Result<Tensor> {
-        self.0.forward_quantized(a)
-    }
-
-    #[cfg(feature = "cuda")]
-    fn try_forward_fused_split_glu(
-        &self,
-        input: &Tensor,
-        split_size: usize,
-        activation: crate::GluActivationType,
-    ) -> Result<Option<Tensor>> {
-        self.0
-            .try_forward_fused_split_glu(input, split_size, activation)
     }
 
     fn quantized_act_type(&self) -> Option<candle_core::DType> {
@@ -2406,29 +1764,6 @@ impl QuantMethod for ReplicatedLayer {
 
     fn has_bias(&self) -> bool {
         self.0.has_bias()
-    }
-
-    fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
-        self.0.get_qtensor()
-    }
-
-    #[cfg(all(feature = "cuda", has_marlin_kernels))]
-    fn prepare_gguf_affine_raw(
-        &self,
-        flat_batch: usize,
-        dtype: DType,
-        device: &Device,
-    ) -> Result<bool> {
-        self.0.prepare_gguf_affine_raw(flat_batch, dtype, device)
-    }
-
-    #[cfg(all(feature = "cuda", has_marlin_kernels))]
-    fn try_gguf_affine_forward_raw(&self, a: &Tensor) -> Result<Option<Tensor>> {
-        self.0.try_gguf_affine_forward_raw(a)
-    }
-
-    fn afq_inner(&self) -> Option<crate::AfqInner> {
-        self.0.afq_inner()
     }
 
     fn apply_isq(
@@ -2513,21 +1848,33 @@ impl CheckpointExpertLoad<'_> {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Arc::new(crate::nvfp4::Nvfp4Layer::stack(layers)?))
             }
+            Some(CheckpointLinearSpec::Mxfp8(_)) => {
+                let layers = builders
+                    .into_iter()
+                    .map(|vb| {
+                        crate::mxfp8::Mxfp8Linear::load(
+                            in_dim,
+                            out_dim,
+                            false,
+                            Shard::default(),
+                            vb,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(crate::mxfp8::Mxfp8Linear::stack(layers)?))
+            }
             Some(CheckpointLinearSpec::Fp8(spec)) => {
-                let Fp8WeightScaleLayout::Block(block_size) = spec.weight_scale else {
-                    candle_core::bail!(
-                        "Checkpoint FP8 experts at `{}.*.{name}` require blockwise weight scales",
-                        self.experts_vb.prefix()
-                    );
+                // Tensor/channel scales become one block per output row, which the blockwise gather serves exactly.
+                let block_size = match spec.weight_scale {
+                    Fp8WeightScaleLayout::Block(block_size) => block_size,
+                    Fp8WeightScaleLayout::Tensor | Fp8WeightScaleLayout::Channel => [1, in_dim],
                 };
+                // Static/per-token activation scales are dropped: experts run W8A16 like the dense dequant fallback.
                 let activation_scheme = match spec.activation {
-                    Fp8ActivationMode::None => None,
                     Fp8ActivationMode::DynamicBlock(_) => Some(crate::Fp8ActivationScheme::Dynamic),
-                    _ => candle_core::bail!(
-                        "Checkpoint FP8 experts at `{}.*.{name}` do not support {:?} activation quantization",
-                        self.experts_vb.prefix(),
-                        spec.activation
-                    ),
+                    Fp8ActivationMode::None
+                    | Fp8ActivationMode::StaticTensor
+                    | Fp8ActivationMode::DynamicToken => None,
                 };
                 let mut weights = Vec::with_capacity(self.num_experts);
                 let mut scales = Vec::with_capacity(self.num_experts);
@@ -2543,7 +1890,7 @@ impl CheckpointExpertLoad<'_> {
                         Shard::default(),
                         DType::F8E4M3,
                     )?);
-                    scales.push(spec.weight_scale.normalize(
+                    let scale = spec.weight_scale.normalize(
                         vb.get_with_hints_dtype(
                             scale_shape,
                             scale_name,
@@ -2551,7 +1898,14 @@ impl CheckpointExpertLoad<'_> {
                             DType::F32,
                         )?,
                         [out_dim, in_dim],
-                    )?);
+                    )?;
+                    scales.push(match spec.weight_scale {
+                        Fp8WeightScaleLayout::Block(_) => scale,
+                        Fp8WeightScaleLayout::Tensor | Fp8WeightScaleLayout::Channel => scale
+                            .reshape(((), 1))?
+                            .broadcast_as((out_dim, 1))?
+                            .contiguous()?,
+                    });
                 }
                 blockwise_fp8_moe(
                     Tensor::stack(&weights, 0)?,
@@ -3018,1268 +2372,5 @@ pub fn compute_n_kv_groups(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::Arc;
-
-    use candle_core::{DType, Device, Tensor};
-    use regex::Regex;
-
-    use super::{
-        distributed, validate_tp_head_layout, ColumnParallelLayer, PackedOutputLayout,
-        ReplicatedLayer, RowParallelLayer,
-    };
-    use crate::{
-        create_isq_executor, set_immediate_isq_config, ActivationQuantizationScheme, Comm,
-        Fp8ActivationScheme, Id, ImmediateIsqConfig, ImmediateIsqOverride, IsqCaptureMode,
-        IsqConsumer, IsqExecutorConfig, IsqPlanParams, IsqRequest, IsqType, LoraLayerRegistry,
-        LoraLinearSpec, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedActivation,
-        QuantizedConfig, QuantizedSerde, QuantizedWeightSource, Shard, ShardedSafeTensors,
-        UnquantLinear,
-    };
-
-    #[test]
-    fn modelopt_nvfp4_experts_preserve_scales_and_excluded_projections() -> candle_core::Result<()>
-    {
-        const HIDDEN: usize = 16;
-        const INTERMEDIATE: usize = 16;
-        const EXPERTS: usize = 2;
-
-        let device = Device::Cpu;
-        let config = serde_json::from_value::<QuantizedConfig>(serde_json::json!({
-            "quant_method": "modelopt",
-            "quant_algo": "W4A16_NVFP4",
-            "group_size": 16,
-            "exclude_modules": [
-                "model.layers.0.mlp.experts.*.up_proj",
-                "model.layers.0.mlp.shared_experts"
-            ]
-        }))
-        .map_err(candle_core::Error::msg)?;
-        let mut tensors = HashMap::new();
-        for (expert, global_scale) in [2f32, 4.].into_iter().enumerate() {
-            for projection in ["gate_proj", "down_proj"] {
-                let prefix = format!("model.layers.0.mlp.experts.{expert}.{projection}");
-                tensors.insert(
-                    format!("{prefix}.weight"),
-                    Tensor::full(0x22u8, (INTERMEDIATE, HIDDEN / 2), &device)?,
-                );
-                tensors.insert(
-                    format!("{prefix}.weight_scale"),
-                    Tensor::ones((INTERMEDIATE, 1), DType::F8E4M3, &device)?,
-                );
-                tensors.insert(
-                    format!("{prefix}.weight_scale_2"),
-                    Tensor::new(global_scale, &device)?,
-                );
-            }
-            tensors.insert(
-                format!("model.layers.0.mlp.experts.{expert}.up_proj.weight"),
-                Tensor::full(global_scale + 1., (INTERMEDIATE, HIDDEN), &device)?,
-            );
-        }
-        tensors.insert(
-            "model.layers.0.mlp.shared_experts.gate_proj.weight".to_string(),
-            Tensor::full(7f32, (INTERMEDIATE, HIDDEN), &device)?,
-        );
-        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, device).pp("model.layers.0.mlp");
-        let shared = crate::fp8_config::checkpoint_linear_b(
-            HIDDEN,
-            INTERMEDIATE,
-            &config,
-            false,
-            Shard::default(),
-            vb.pp("shared_experts.gate_proj"),
-        )?;
-        let experts =
-            super::PreQuantizedExperts::new(HIDDEN, INTERMEDIATE, EXPERTS, &Some(config), vb)?;
-        for projection in [&experts.fused_gate_proj, &experts.fused_down_proj] {
-            let values = projection
-                .dequantize_w()?
-                .to_dtype(DType::F32)?
-                .to_vec3::<f32>()?;
-            for (values, expected) in values.iter().zip([2f32, 4.]) {
-                assert!(values.iter().flatten().all(|value| *value == expected));
-            }
-        }
-        let up = experts.fused_up_proj.dequantize_w()?.to_vec3::<f32>()?;
-        for (values, expected) in up.iter().zip([3f32, 5.]) {
-            assert!(values.iter().flatten().all(|value| *value == expected));
-        }
-        assert!(shared
-            .dequantize_w()?
-            .to_vec2::<f32>()?
-            .iter()
-            .flatten()
-            .all(|value| *value == 7.));
-        Ok(())
-    }
-
-    #[test]
-    fn compressed_tensors_nvfp4_experts_use_reciprocal_global_scales() -> candle_core::Result<()> {
-        const HIDDEN: usize = 16;
-        const EXPERTS: usize = 2;
-
-        let device = Device::Cpu;
-        let config = serde_json::from_value::<QuantizedConfig>(serde_json::json!({
-            "quant_method": "compressed-tensors",
-            "format": "nvfp4-pack-quantized",
-            "config_groups": {
-                "group_0": {
-                    "targets": ["Linear"],
-                    "weights": {
-                        "num_bits": 4,
-                        "type": "float",
-                        "strategy": "tensor_group",
-                        "group_size": 16,
-                        "dynamic": false,
-                        "symmetric": true
-                    },
-                    "input_activations": null
-                }
-            }
-        }))
-        .map_err(candle_core::Error::msg)?;
-        let mut tensors = HashMap::new();
-        for (expert, global_scale) in [2f32, 4.].into_iter().enumerate() {
-            for projection in ["gate_proj", "up_proj", "down_proj"] {
-                let prefix = format!("model.layers.0.mlp.experts.{expert}.{projection}");
-                tensors.insert(
-                    format!("{prefix}.weight_packed"),
-                    Tensor::full(0x22u8, (HIDDEN, HIDDEN / 2), &device)?,
-                );
-                tensors.insert(
-                    format!("{prefix}.weight_scale"),
-                    Tensor::ones((HIDDEN, 1), DType::F8E4M3, &device)?,
-                );
-                tensors.insert(
-                    format!("{prefix}.weight_global_scale"),
-                    Tensor::new(&[global_scale], &device)?,
-                );
-            }
-        }
-        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, device).pp("model.layers.0.mlp");
-        let experts = super::PreQuantizedExperts::new(HIDDEN, HIDDEN, EXPERTS, &Some(config), vb)?;
-        for projection in [
-            &experts.fused_gate_proj,
-            &experts.fused_up_proj,
-            &experts.fused_down_proj,
-        ] {
-            let values = projection
-                .dequantize_w()?
-                .to_dtype(DType::F32)?
-                .to_vec3::<f32>()?;
-            for (values, expected) in values.iter().zip([0.5f32, 0.25]) {
-                assert!(values.iter().flatten().all(|value| *value == expected));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn nvfp4_tensor_parallel_shards_preserve_fused_global_scale_groups() -> candle_core::Result<()>
-    {
-        const INPUT: usize = 32;
-        const OUTPUT: usize = 4;
-        const WORLD_SIZE: usize = 2;
-
-        let device = Device::Cpu;
-        let config = Some(
-            serde_json::from_value::<QuantizedConfig>(serde_json::json!({
-                "quant_method": "compressed-tensors",
-                "format": "nvfp4-pack-quantized",
-                "config_groups": {
-                    "group_0": {
-                        "targets": ["Linear"],
-                        "weights": {
-                            "num_bits": 4,
-                            "type": "float",
-                            "strategy": "tensor_group",
-                            "group_size": 16,
-                            "dynamic": false,
-                            "symmetric": true
-                        },
-                        "input_activations": null
-                    }
-                }
-            }))
-            .map_err(candle_core::Error::msg)?,
-        );
-        let tensors = HashMap::from([
-            (
-                "gate_up_proj.weight_packed".to_string(),
-                Tensor::full(0x22u8, (OUTPUT, INPUT / 2), &device)?,
-            ),
-            (
-                "gate_up_proj.weight_scale".to_string(),
-                Tensor::new(&[[1f32, 2.], [3., 4.], [5., 6.], [7., 8.]], &device)?
-                    .to_dtype(DType::F8E4M3)?,
-            ),
-            (
-                "gate_up_proj.weight_global_scale".to_string(),
-                Tensor::new(&[2f32, 4.], &device)?,
-            ),
-        ]);
-        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, device.clone()).pp("gate_up_proj");
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 1, WORLD_SIZE)?);
-        let column = ColumnParallelLayer::new_with_shard(
-            INPUT,
-            OUTPUT,
-            &config,
-            false,
-            &comm,
-            Shard::Simple {
-                dim: 0,
-                rank: 1,
-                world_size: WORLD_SIZE,
-            },
-            vb.clone(),
-        )?;
-        let column = column
-            .dequantize_w()?
-            .to_dtype(DType::F32)?
-            .to_vec2::<f32>()?;
-        assert_eq!(column.len(), OUTPUT / WORLD_SIZE);
-        for (values, expected) in column.iter().zip([[1.25f32, 1.5], [1.75, 2.]]) {
-            for (block, expected) in values
-                .as_chunks::<{ INPUT / WORLD_SIZE }>()
-                .0
-                .iter()
-                .zip(expected)
-            {
-                assert!(block.iter().all(|value| *value == expected));
-            }
-        }
-        // CPU communicators always report one rank, so pass the input shard directly.
-        let row = crate::fp8_config::checkpoint_linear_b(
-            INPUT,
-            OUTPUT,
-            config.as_ref().unwrap(),
-            false,
-            Shard::Simple {
-                dim: 1,
-                rank: 1,
-                world_size: WORLD_SIZE,
-            },
-            vb,
-        )?;
-        let row = row.dequantize_w()?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
-        assert_eq!(row.len(), OUTPUT);
-        for (values, expected) in row.iter().zip([1f32, 2., 1.5, 2.]) {
-            assert_eq!(values.len(), INPUT / WORLD_SIZE);
-            assert!(values.iter().all(|value| *value == expected));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn checkpoint_experts_reject_mixed_precision_within_projection() -> candle_core::Result<()> {
-        let config = serde_json::from_value::<QuantizedConfig>(serde_json::json!({
-            "quant_method": "modelopt",
-            "quant_algo": "W4A16_NVFP4",
-            "group_size": 16,
-            "exclude_modules": ["model.layers.0.mlp.experts.1.gate_proj"]
-        }))
-        .map_err(candle_core::Error::msg)?;
-        let vb = ShardedSafeTensors::wrap(HashMap::new(), DType::F32, Device::Cpu)
-            .pp("model.layers.0.mlp");
-        let error = super::PreQuantizedExperts::new(16, 16, 2, &Some(config), vb)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("require the same quantization format and activation scheme"));
-        Ok(())
-    }
-
-    #[derive(Debug)]
-    struct SharedActivationWeight {
-        output: Tensor,
-        active_lora: bool,
-        tracking_stats: bool,
-    }
-
-    impl QuantizedSerde for SharedActivationWeight {
-        fn name(&self) -> &'static str {
-            "shared-activation-weight"
-        }
-    }
-
-    impl QuantMethod for SharedActivationWeight {
-        fn new(_method: QuantMethodConfig) -> candle_core::Result<Self> {
-            candle_core::bail!("test weight cannot be constructed from a quantization config")
-        }
-
-        fn dequantize_w(&self) -> candle_core::Result<Tensor> {
-            Ok(self.output.clone())
-        }
-
-        fn forward_raw(&self, _a: &Tensor) -> candle_core::Result<Tensor> {
-            Ok(self.output.clone())
-        }
-
-        fn activation_quantization_scheme(&self) -> Option<ActivationQuantizationScheme> {
-            Some(ActivationQuantizationScheme {
-                dtype: DType::F8E4M3,
-                block_shape: [1, 4],
-            })
-        }
-
-        fn quantize_activation(&self, a: &Tensor) -> candle_core::Result<QuantizedActivation> {
-            let scheme = self.activation_quantization_scheme().unwrap();
-            QuantizedActivation::new(
-                Tensor::zeros(a.dims(), scheme.dtype, a.device())?,
-                Tensor::ones((a.elem_count() / 4, 1), DType::F32, a.device())?,
-                a.dims().to_vec(),
-                a.dtype(),
-                scheme,
-            )
-        }
-
-        fn try_quantize_glu(
-            &self,
-            gate: &Tensor,
-            value: &Tensor,
-            activation: crate::GluActivationType,
-        ) -> candle_core::Result<Option<QuantizedActivation>> {
-            assert!(
-                !self.active_lora && !self.tracking_stats,
-                "guarded projection reached fused quantization"
-            );
-            if gate.shape() != value.shape()
-                || !matches!(activation, crate::GluActivationType::Relu)
-            {
-                return Ok(None);
-            }
-            self.quantize_activation(gate).map(Some)
-        }
-
-        fn forward_quantized(&self, _a: &QuantizedActivation) -> candle_core::Result<Tensor> {
-            Ok(self.output.clone())
-        }
-
-        fn is_dynamic_lora_active(&self) -> bool {
-            self.active_lora
-        }
-
-        fn stats_snapshot(&self) -> Option<(usize, usize)> {
-            self.tracking_stats.then_some((1, 1))
-        }
-
-        fn quantized_act_type(&self) -> Option<DType> {
-            None
-        }
-
-        fn dtype_and_device(&self) -> (DType, Device) {
-            (self.output.dtype(), self.output.device().clone())
-        }
-
-        fn plan_isq(&self, _request: &IsqRequest) -> candle_core::Result<IsqPlanParams> {
-            candle_core::bail!("test weight cannot be quantized")
-        }
-
-        fn add_delta_w(&self, _delta: &Tensor) -> candle_core::Result<Arc<dyn QuantMethod>> {
-            candle_core::bail!("test weight cannot apply deltas")
-        }
-
-        fn apply_isq(
-            self: Arc<Self>,
-            _dtype: Option<IsqType>,
-            _device: Device,
-            _n_quantized: &AtomicUsize,
-            _imatrix_weight: Option<Vec<f32>>,
-            _guard: QuantizeOntoGuard,
-        ) -> candle_core::Result<Arc<dyn QuantMethod>> {
-            Ok(self)
-        }
-    }
-
-    struct DenseWeightSource;
-
-    impl QuantizedWeightSource for DenseWeightSource {
-        fn contains(&self, name: &str) -> bool {
-            name == "model.embed_tokens.weight"
-        }
-
-        fn load_linear(
-            &self,
-            key: &str,
-            device: &Device,
-            _shard: Shard,
-        ) -> candle_core::Result<Option<std::sync::Arc<dyn QuantMethod>>> {
-            if key != "model.embed_tokens" {
-                return Ok(None);
-            }
-            let weight = Tensor::zeros((64, 32), DType::F32, device)?;
-            Ok(Some(std::sync::Arc::new(UnquantLinear::new(
-                QuantMethodConfig::Unquantized(candle_nn::Linear::new(weight, None)),
-            )?)))
-        }
-
-        fn load_optional_tensor(
-            &self,
-            _name: &str,
-            _device: &Device,
-        ) -> candle_core::Result<Option<Tensor>> {
-            Ok(None)
-        }
-
-        fn shard_alignment(&self, _key: &str) -> candle_core::Result<usize> {
-            Ok(1)
-        }
-
-        fn pack_factor(&self, _dtype: DType) -> candle_core::Result<usize> {
-            Ok(1)
-        }
-
-        fn pack_factor_for(&self, _key: &str, _dtype: DType) -> candle_core::Result<Option<usize>> {
-            Ok(Some(1))
-        }
-    }
-
-    struct MatformerWeightSource;
-
-    impl QuantizedWeightSource for MatformerWeightSource {
-        fn contains(&self, name: &str) -> bool {
-            matches!(name, "row.weight" | "column.weight" | "replicated.weight")
-        }
-
-        fn load_linear(
-            &self,
-            key: &str,
-            device: &Device,
-            _shard: Shard,
-        ) -> candle_core::Result<Option<std::sync::Arc<dyn QuantMethod>>> {
-            let shape = match key {
-                "row" => (5, 8),
-                "column" => (8, 4),
-                "replicated" => (6, 4),
-                _ => return Ok(None),
-            };
-            let weight = Tensor::zeros(shape, DType::F32, device)?;
-            Ok(Some(std::sync::Arc::new(UnquantLinear::new(
-                QuantMethodConfig::Unquantized(candle_nn::Linear::new(weight, None)),
-            )?)))
-        }
-
-        fn load_optional_tensor(
-            &self,
-            name: &str,
-            device: &Device,
-        ) -> candle_core::Result<Option<Tensor>> {
-            let size = match name {
-                "row.bias" => 5,
-                "column.bias" => 8,
-                "replicated.bias" => 6,
-                _ => return Ok(None),
-            };
-            Tensor::zeros(size, DType::F32, device).map(Some)
-        }
-
-        fn shard_alignment(&self, _key: &str) -> candle_core::Result<usize> {
-            Ok(1)
-        }
-
-        fn pack_factor(&self, _dtype: DType) -> candle_core::Result<usize> {
-            Ok(1)
-        }
-
-        fn pack_factor_for(&self, _key: &str, _dtype: DType) -> candle_core::Result<Option<usize>> {
-            Ok(Some(1))
-        }
-    }
-
-    fn install_immediate(ty: IsqType, overrides: Vec<ImmediateIsqOverride>) {
-        let ty = Some(ty);
-        let (executor, _) = create_isq_executor(IsqExecutorConfig::new(ty));
-        let promoted = Regex::new(r"^model\.embed_tokens\.weight$").unwrap();
-        set_immediate_isq_config(
-            ImmediateIsqConfig::new(ty, vec![promoted.clone()], IsqCaptureMode::Immediate)
-                .with_promoted_predicates(vec![promoted])
-                .with_overrides(overrides),
-            executor,
-        );
-    }
-
-    fn tracked_from_linear() -> crate::TrackedModule {
-        let vb = ShardedSafeTensors::wrap(
-            HashMap::<String, candle_core::Tensor>::new(),
-            candle_core::DType::F32,
-            candle_core::Device::Cpu,
-        )
-        .pp("model")
-        .pp("embed_tokens");
-        let tracker = vb.tracker().clone();
-        let linear = candle_nn::Linear::new(
-            candle_core::Tensor::zeros(
-                (64, 256),
-                candle_core::DType::F32,
-                &candle_core::Device::Cpu,
-            )
-            .unwrap(),
-            None,
-        );
-        let _ = ReplicatedLayer::from_linear(linear, vb).unwrap();
-        let tracked = tracker.get()[0].clone();
-        crate::clear_immediate_isq();
-        tracked
-    }
-
-    #[test]
-    fn distributed_wrappers_preserve_shared_activation_forwarding() -> candle_core::Result<()> {
-        let device = Device::Cpu;
-        let output = Tensor::from_vec(vec![1f32, 2.], (1, 2), &device)?;
-        let weight = Arc::new(SharedActivationWeight {
-            output,
-            active_lora: false,
-            tracking_stats: false,
-        }) as Arc<dyn QuantMethod>;
-        let bias = Tensor::from_vec(vec![3f32, 4.], (2,), &device)?;
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
-        let activation_input = Tensor::zeros((1, 4), DType::BF16, &device)?;
-
-        let row = RowParallelLayer {
-            weight: weight.clone(),
-            bias: Some(bias.clone()),
-            all_reduce: distributed::SumAllReduce::new(&comm),
-        };
-        let column = ColumnParallelLayer {
-            weight: weight.clone(),
-            bias: Some(bias),
-        };
-        let replicated = ReplicatedLayer(weight);
-
-        let expected_scheme = ActivationQuantizationScheme {
-            dtype: DType::F8E4M3,
-            block_shape: [1, 4],
-        };
-        for layer in [&row as &dyn QuantMethod, &column, &replicated] {
-            assert_eq!(
-                layer.activation_quantization_scheme(),
-                Some(expected_scheme)
-            );
-        }
-
-        for layer in [&row as &dyn QuantMethod, &column, &replicated] {
-            let activation = layer
-                .try_quantize_glu(
-                    &activation_input,
-                    &activation_input,
-                    crate::GluActivationType::Relu,
-                )?
-                .expect("wrapper must preserve optional quantization capability");
-            assert_eq!(activation.source_shape(), activation_input.dims());
-            assert_eq!(
-                layer.forward_quantized(&activation)?.to_vec2::<f32>()?,
-                layer.forward(&activation_input)?.to_vec2::<f32>()?
-            );
-            assert!(layer
-                .try_quantize_glu(
-                    &activation_input,
-                    &activation_input,
-                    crate::GluActivationType::Gelu,
-                )?
-                .is_none());
-        }
-
-        let activation = row.quantize_activation(&activation_input)?;
-        assert_eq!(
-            row.forward_quantized(&activation)?.to_vec2::<f32>()?,
-            vec![vec![4., 6.]]
-        );
-        assert_eq!(
-            column.forward_quantized(&activation)?.to_vec2::<f32>()?,
-            vec![vec![4., 6.]]
-        );
-        assert_eq!(
-            replicated
-                .forward_quantized(&activation)?
-                .to_vec2::<f32>()?,
-            vec![vec![1., 2.]]
-        );
-        Ok(())
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn fused_glu_wrapper_guards_preserve_lora_and_stats_inputs() -> candle_core::Result<()> {
-        let device = Device::new_cuda(0)?;
-        let input = Tensor::zeros((2, 4), DType::BF16, &device)?;
-        let output = Tensor::zeros((2, 2), DType::BF16, &device)?;
-        for (active_lora, tracking_stats) in [(true, false), (false, true)] {
-            let weight = Arc::new(SharedActivationWeight {
-                output: output.clone(),
-                active_lora,
-                tracking_stats,
-            }) as Arc<dyn QuantMethod>;
-            let column = ColumnParallelLayer { weight, bias: None };
-            assert!(crate::try_forward_fused_quantized_glu(
-                &input,
-                &input,
-                &column,
-                crate::GluActivationType::Relu,
-            )?
-            .is_none());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn packed_column_shards_each_projection_before_concatenating() -> candle_core::Result<()> {
-        let device = Device::Cpu;
-        let matrix = |rows: usize, base: f32| {
-            Tensor::from_vec(
-                (0..rows)
-                    .flat_map(|row| [base + row as f32, base + row as f32 + 0.5])
-                    .collect::<Vec<_>>(),
-                (rows, 2),
-                &device,
-            )
-        };
-        let tensors = HashMap::from([
-            ("q.weight".to_string(), matrix(8, 0.)?),
-            ("k.weight".to_string(), matrix(4, 100.)?),
-            ("v.weight".to_string(), matrix(4, 200.)?),
-        ]);
-        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, device.clone());
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 1, 2)?);
-        let shards = [
-            Shard::Simple {
-                dim: 0,
-                rank: 1,
-                world_size: 2,
-            },
-            Shard::Offset {
-                dim: 0,
-                offset: 0,
-                len: 2,
-            },
-            Shard::Offset {
-                dim: 0,
-                offset: 2,
-                len: 2,
-            },
-        ];
-        let group = ColumnParallelLayer::new_packed(
-            2,
-            &[8, 4, 4],
-            &["q", "k", "v"],
-            &None,
-            false,
-            &comm,
-            Some(&shards),
-            vb,
-        )?
-        .expect("compatible projections should pack");
-
-        assert_eq!(group.rows_per_rank, [4, 2, 2]);
-        assert_eq!(
-            group.packed.dequantize_w()?.to_vec2::<f32>()?,
-            vec![
-                vec![4., 4.5],
-                vec![5., 5.5],
-                vec![6., 6.5],
-                vec![7., 7.5],
-                vec![100., 100.5],
-                vec![101., 101.5],
-                vec![202., 202.5],
-                vec![203., 203.5],
-            ]
-        );
-
-        let input = Tensor::new(&[[2f32, -1.]], &device)?;
-        let packed_output = group.packed.forward(&input)?;
-        let mut offset = 0;
-        for (projection, &rows) in group.constituents.iter().zip(&group.rows_per_rank) {
-            assert_eq!(
-                projection.forward(&input)?.to_vec2::<f32>()?,
-                packed_output.narrow(1, offset, rows)?.to_vec2::<f32>()?
-            );
-            offset += rows;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn packed_output_layout_stays_within_tp_shards_and_preserves_canonical_weights(
-    ) -> candle_core::Result<()> {
-        let device = Device::Cpu;
-        let layout = PackedOutputLayout::rank_local_interleaved_to_grouped(4, &[1, 1], 2)?;
-        assert_eq!(layout.runtime_to_canonical(), &[0, 2, 1, 3, 4, 6, 5, 7]);
-        let weight = Tensor::from_vec(
-            (0..8).flat_map(|row| [row as f32, 0.]).collect::<Vec<_>>(),
-            (8, 2),
-            &device,
-        )?;
-        let registry = Arc::new(LoraLayerRegistry::new());
-        let vb = ShardedSafeTensors::wrap(
-            HashMap::from([("q.weight".to_string(), weight)]),
-            DType::F32,
-            device.clone(),
-        )
-        .with_lora_registry(registry.clone());
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 1, 2)?);
-        let q_shard = Shard::Simple {
-            dim: 0,
-            rank: 1,
-            world_size: 2,
-        };
-        let group = ColumnParallelLayer::new_packed_with_output_layouts(
-            2,
-            &[8],
-            &["q"],
-            &[layout],
-            &None,
-            false,
-            &comm,
-            Some(&[q_shard]),
-            vb,
-        )?
-        .expect("rank-local row permutation should pack");
-
-        assert_eq!(
-            group.packed.dequantize_w()?.to_vec2::<f32>()?,
-            vec![vec![4., 0.], vec![6., 0.], vec![5., 0.], vec![7., 0.]]
-        );
-        assert_eq!(
-            group.constituents[0].dequantize_w()?.to_vec2::<f32>()?,
-            vec![vec![4., 0.], vec![5., 0.], vec![6., 0.], vec![7., 0.]]
-        );
-        assert_eq!(
-            group.constituents[0]
-                .forward(&Tensor::new(&[[1f32, 0.]], &device)?)?
-                .to_vec2::<f32>()?,
-            vec![vec![4., 6., 5., 7.]]
-        );
-        assert_eq!(
-            registry.sites()[0].spec().output_runtime_to_canonical(),
-            Some(&[0, 2, 1, 3, 4, 6, 5, 7][..])
-        );
-        let uqff_layer = group.constituents[0].clone().apply_isq(
-            None,
-            device,
-            &AtomicUsize::new(0),
-            None,
-            QuantizeOntoGuard::new().with_consumer(IsqConsumer::UqffWrite),
-        )?;
-        assert!(uqff_layer.isq_serde_supported());
-        assert_eq!(
-            uqff_layer.dequantize_w()?.to_vec2::<f32>()?,
-            vec![vec![4., 0.], vec![5., 0.], vec![6., 0.], vec![7., 0.]]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn packed_output_layout_permutates_fp8_scale_blocks() -> candle_core::Result<()> {
-        let device = Device::Cpu;
-        let scales = Tensor::new(&[[1f32, 1.], [2., 2.], [3., 3.], [4., 4.]], &device)?;
-        let tensors = HashMap::from([
-            (
-                "q.weight".to_string(),
-                Tensor::ones((8, 4), DType::F8E4M3, &device)?,
-            ),
-            ("q.weight_scale_inv".to_string(), scales),
-        ]);
-        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, device.clone());
-        let config = Some(QuantizedConfig::Fp8 {
-            weight_block_size: Some(vec![2, 2]),
-            activation_scheme: Some(Fp8ActivationScheme::Dynamic),
-            fmt: Some("e4m3fn".to_string()),
-            modules_to_not_convert: Vec::new(),
-        });
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
-        let layout = PackedOutputLayout::rank_local_interleaved_to_grouped(2, &[2, 2], 1)?;
-        let group = ColumnParallelLayer::new_packed_with_output_layouts(
-            4,
-            &[8],
-            &["q"],
-            &[layout],
-            &config,
-            false,
-            &comm,
-            None,
-            vb,
-        )?
-        .expect("block-preserving FP8 output layout should pack");
-
-        let physical = group
-            .packed
-            .dequantize_w()?
-            .to_dtype(DType::F32)?
-            .to_vec2::<f32>()?;
-        assert_eq!(
-            physical.iter().map(|row| row[0]).collect::<Vec<_>>(),
-            vec![1., 1., 3., 3., 2., 2., 4., 4.]
-        );
-        let canonical = group.constituents[0]
-            .dequantize_w()?
-            .to_dtype(DType::F32)?
-            .to_vec2::<f32>()?;
-        assert_eq!(
-            canonical.iter().map(|row| row[0]).collect::<Vec<_>>(),
-            vec![1., 1., 2., 2., 3., 3., 4., 4.]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn packed_blockwise_fp8_weight_scale_alias_falls_back() -> candle_core::Result<()> {
-        let device = Device::Cpu;
-        let tensors = HashMap::from([
-            (
-                "q.weight".to_string(),
-                Tensor::ones((4, 4), DType::F8E4M3, &device)?,
-            ),
-            (
-                "q.weight_scale".to_string(),
-                Tensor::ones((2, 2), DType::F32, &device)?,
-            ),
-        ]);
-        let vb = ShardedSafeTensors::wrap(tensors, DType::BF16, device.clone());
-        let config = Some(QuantizedConfig::Fp8 {
-            weight_block_size: Some(vec![2, 2]),
-            activation_scheme: Some(Fp8ActivationScheme::Dynamic),
-            fmt: Some("e4m3".to_string()),
-            modules_to_not_convert: Vec::new(),
-        });
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
-        assert!(ColumnParallelLayer::new_packed(
-            4,
-            &[4],
-            &["q"],
-            &config,
-            false,
-            &comm,
-            None,
-            vb.clone(),
-        )?
-        .is_none());
-        ColumnParallelLayer::new(4, 4, &config, false, &comm, vb.pp("q"))?;
-        Ok(())
-    }
-
-    #[test]
-    fn packed_output_layout_falls_back_if_fp8_blocks_are_split() -> candle_core::Result<()> {
-        let device = Device::Cpu;
-        let tensors = HashMap::from([
-            (
-                "q.weight".to_string(),
-                Tensor::ones((4, 4), DType::F8E4M3, &device)?,
-            ),
-            (
-                "q.weight_scale_inv".to_string(),
-                Tensor::ones((2, 2), DType::F32, &device)?,
-            ),
-        ]);
-        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, device.clone());
-        let config = Some(QuantizedConfig::Fp8 {
-            weight_block_size: Some(vec![2, 2]),
-            activation_scheme: Some(Fp8ActivationScheme::Dynamic),
-            fmt: Some("e4m3".to_string()),
-            modules_to_not_convert: Vec::new(),
-        });
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
-        let layout = PackedOutputLayout::rank_local_interleaved_to_grouped(2, &[1, 1], 1)?;
-        assert!(ColumnParallelLayer::new_packed_with_output_layouts(
-            4,
-            &[4],
-            &["q"],
-            &[layout],
-            &config,
-            false,
-            &comm,
-            None,
-            vb,
-        )?
-        .is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn packed_projection_missing_weights_falls_back() -> candle_core::Result<()> {
-        let device = Device::Cpu;
-        let vb = ShardedSafeTensors::wrap(HashMap::new(), DType::F32, device.clone());
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
-        assert!(ColumnParallelLayer::new_packed(
-            4,
-            &[4, 4],
-            &["gate", "up"],
-            &None,
-            false,
-            &comm,
-            None,
-            vb,
-        )?
-        .is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn packed_blockwise_fp8_preserves_scale_rows_and_outputs() -> candle_core::Result<()> {
-        let device = Device::Cpu;
-        let tensors = HashMap::from([
-            (
-                "gate.weight".to_string(),
-                Tensor::ones((4, 4), DType::F8E4M3, &device)?,
-            ),
-            (
-                "gate.weight_scale_inv".to_string(),
-                Tensor::new(&[[2f32, 3.], [5., 7.]], &device)?,
-            ),
-            (
-                "up.weight".to_string(),
-                Tensor::ones((4, 4), DType::F8E4M3, &device)?,
-            ),
-            (
-                "up.weight_scale_inv".to_string(),
-                Tensor::new(&[[11f32, 13.], [17., 19.]], &device)?,
-            ),
-        ]);
-        let vb = ShardedSafeTensors::wrap(tensors, DType::BF16, device.clone());
-        let config = Some(QuantizedConfig::Fp8 {
-            weight_block_size: Some(vec![2, 2]),
-            activation_scheme: Some(Fp8ActivationScheme::Dynamic),
-            fmt: Some("e4m3".to_string()),
-            modules_to_not_convert: Vec::new(),
-        });
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
-        let group = ColumnParallelLayer::new_packed(
-            4,
-            &[4, 4],
-            &["gate", "up"],
-            &config,
-            false,
-            &comm,
-            None,
-            vb.clone(),
-        )?
-        .expect("aligned FP8 projections should pack");
-        let gate = ColumnParallelLayer::new(4, 4, &config, false, &comm, vb.pp("gate"))?;
-        let up = ColumnParallelLayer::new(4, 4, &config, false, &comm, vb.pp("up"))?;
-        let expected_weight = Tensor::cat(&[&gate.dequantize_w()?, &up.dequantize_w()?], 0)?;
-        assert_eq!(
-            group
-                .packed
-                .dequantize_w()?
-                .to_dtype(DType::F32)?
-                .to_vec2::<f32>()?,
-            expected_weight.to_dtype(DType::F32)?.to_vec2::<f32>()?
-        );
-
-        let input = Tensor::new(&[[1f32, 2., 3., 4.]], &device)?.to_dtype(DType::BF16)?;
-        let packed_output = group.packed.forward(&input)?.to_dtype(DType::F32)?;
-        for (index, projection) in group.constituents.iter().enumerate() {
-            assert_eq!(
-                projection
-                    .forward(&input)?
-                    .to_dtype(DType::F32)?
-                    .to_vec2::<f32>()?,
-                packed_output.narrow(1, index * 4, 4)?.to_vec2::<f32>()?
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn packed_blockwise_fp8_falls_back_on_unaligned_boundary() -> candle_core::Result<()> {
-        let device = Device::Cpu;
-        let tensors = HashMap::from([
-            (
-                "first.weight".to_string(),
-                Tensor::ones((3, 4), DType::F8E4M3, &device)?,
-            ),
-            (
-                "first.weight_scale_inv".to_string(),
-                Tensor::ones((2, 2), DType::F32, &device)?,
-            ),
-            (
-                "second.weight".to_string(),
-                Tensor::ones((4, 4), DType::F8E4M3, &device)?,
-            ),
-            (
-                "second.weight_scale_inv".to_string(),
-                Tensor::ones((2, 2), DType::F32, &device)?,
-            ),
-        ]);
-        let vb = ShardedSafeTensors::wrap(tensors, DType::BF16, device.clone());
-        let config = Some(QuantizedConfig::Fp8 {
-            weight_block_size: Some(vec![2, 2]),
-            activation_scheme: Some(Fp8ActivationScheme::Dynamic),
-            fmt: Some("e4m3".to_string()),
-            modules_to_not_convert: Vec::new(),
-        });
-        let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
-        assert!(ColumnParallelLayer::new_packed(
-            4,
-            &[3, 4],
-            &["first", "second"],
-            &config,
-            false,
-            &comm,
-            None,
-            vb,
-        )?
-        .is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn replicated_from_linear_uses_sensitive_default() {
-        install_immediate(IsqType::AFQ4, Vec::new());
-        assert_eq!(tracked_from_linear().ty, Some(IsqType::AFQ6));
-    }
-
-    #[test]
-    fn replicated_from_linear_preserves_explicit_type() {
-        install_immediate(
-            IsqType::AFQ4,
-            vec![ImmediateIsqOverride {
-                predicate: Some(Regex::new(r"^model\.embed_tokens\.weight$").unwrap()),
-                layer_range: None,
-                ty: Some(IsqType::AFQ2),
-                device: None,
-            }],
-        );
-        assert_eq!(tracked_from_linear().ty, Some(IsqType::AFQ2));
-    }
-
-    #[test]
-    fn replicated_from_linear_promotes_q4k_sensitive_default() {
-        install_immediate(IsqType::Q4K, Vec::new());
-        assert_eq!(tracked_from_linear().ty, Some(IsqType::Q6K));
-    }
-
-    #[test]
-    fn replicated_from_linear_promotes_q6k_sensitive_default() {
-        install_immediate(IsqType::Q6K, Vec::new());
-        assert_eq!(tracked_from_linear().ty, Some(IsqType::Q8_0));
-    }
-
-    #[test]
-    fn replicated_from_linear_preserves_explicit_q_type() {
-        install_immediate(
-            IsqType::Q4K,
-            vec![ImmediateIsqOverride {
-                predicate: Some(Regex::new(r"^model\.embed_tokens\.weight$").unwrap()),
-                layer_range: None,
-                ty: Some(IsqType::Q4_0),
-                device: None,
-            }],
-        );
-        assert_eq!(tracked_from_linear().ty, Some(IsqType::Q4_0));
-    }
-
-    #[test]
-    fn replicated_weight_source_is_tracked_for_immediate_isq() {
-        install_immediate(IsqType::Q8_0, Vec::new());
-        let vb =
-            ShardedSafeTensors::wrap(HashMap::<String, Tensor>::new(), DType::F32, Device::Cpu)
-                .with_weight_source(std::sync::Arc::new(DenseWeightSource))
-                .pp("model")
-                .pp("embed_tokens");
-        let tracker = vb.tracker().clone();
-        let layer = ReplicatedLayer::new(32, 64, &None, false, vb).unwrap();
-        crate::clear_immediate_isq();
-
-        layer
-            .forward_raw(&Tensor::zeros((1, 32), DType::F32, &Device::Cpu).unwrap())
-            .unwrap();
-        assert_eq!(tracker.get().len(), 1);
-        assert_eq!(tracker.get()[0].key, "model.embed_tokens");
-    }
-
-    #[test]
-    fn weight_source_precedes_checkpoint_quantization_for_parallel_linears() {
-        let config = Some(QuantizedConfig::GptqAwq {
-            bits: 4,
-            group_size: 128,
-            checkpoint_format: None,
-            is_awq: true,
-        });
-        let comm = std::sync::Arc::new(Comm::from_device(Id::new(), &Device::Cpu, 0, 1).unwrap());
-        let vb = || {
-            ShardedSafeTensors::wrap(HashMap::<String, Tensor>::new(), DType::F32, Device::Cpu)
-                .with_weight_source(std::sync::Arc::new(DenseWeightSource))
-                .pp("model")
-                .pp("embed_tokens")
-        };
-
-        let layers = [
-            ReplicatedLayer::new(32, 64, &config, false, vb()).unwrap(),
-            ColumnParallelLayer::new(32, 64, &config, false, &comm, vb()).unwrap(),
-            RowParallelLayer::new(32, 64, &config, false, &comm, vb()).unwrap(),
-        ];
-        for layer in layers {
-            assert_eq!(layer.name(), "unquant-linear");
-            assert_eq!(
-                layer
-                    .forward_raw(&Tensor::zeros((1, 32), DType::F32, &Device::Cpu).unwrap())
-                    .unwrap()
-                    .dims(),
-                &[1, 64]
-            );
-        }
-    }
-
-    #[test]
-    fn matformer_factories_transform_weight_source_layers() -> candle_core::Result<()> {
-        let ty = Some(IsqType::Q8_0);
-        let (executor, _) = create_isq_executor(IsqExecutorConfig::new(ty));
-        set_immediate_isq_config(
-            ImmediateIsqConfig::new(
-                ty,
-                vec![Regex::new(r"^(row|column|replicated)\.weight$").unwrap()],
-                IsqCaptureMode::CaptureMatches,
-            ),
-            executor,
-        );
-        let config = Some(QuantizedConfig::GptqAwq {
-            bits: 4,
-            group_size: 128,
-            checkpoint_format: None,
-            is_awq: true,
-        });
-        let comm = std::sync::Arc::new(Comm::from_device(Id::new(), &Device::Cpu, 0, 1)?);
-        let vb = |prefix| {
-            let vb =
-                ShardedSafeTensors::wrap(HashMap::<String, Tensor>::new(), DType::F32, Device::Cpu)
-                    .with_weight_source(std::sync::Arc::new(MatformerWeightSource))
-                    .pp(prefix);
-            let tracker = vb.tracker().clone();
-            (vb, tracker)
-        };
-
-        let (row_vb, row_tracker) = vb("row");
-        let row = RowParallelLayer::new_matformer(4, 5, 8, &config, true, &comm, row_vb)?;
-        let (column_vb, column_tracker) = vb("column");
-        let column = ColumnParallelLayer::new_matformer(4, 4, 8, &config, true, &comm, column_vb)?;
-        let kept = Tensor::new(&[0u32, 2], &Device::Cpu)?;
-        let (replicated_vb, replicated_tracker) = vb("replicated");
-        let replicated = ReplicatedLayer::new_layers_matformer_indices(
-            4,
-            6,
-            Some(&kept),
-            3,
-            &config,
-            true,
-            replicated_vb,
-        )?;
-        crate::clear_immediate_isq();
-
-        for tracker in [row_tracker, column_tracker, replicated_tracker] {
-            let tracked = tracker.get();
-            assert_eq!(tracked.len(), 1);
-            assert!(tracked[0].shard.is_none());
-        }
-
-        for (layer, input, output) in [(row, 4, 5), (column, 4, 4), (replicated, 4, 4)] {
-            assert_eq!(
-                layer
-                    .forward_raw(&Tensor::zeros((1, input), DType::F32, &Device::Cpu)?)?
-                    .dims(),
-                &[1, output]
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn spec_aware_layers_register_exact_feature_maps() -> candle_core::Result<()> {
-        let replicated_registry = std::sync::Arc::new(LoraLayerRegistry::new());
-        let replicated_vb = ShardedSafeTensors::wrap(
-            HashMap::from([(
-                "replicated.weight".to_string(),
-                Tensor::zeros((3, 4), DType::F32, &Device::Cpu)?,
-            )]),
-            DType::F32,
-            Device::Cpu,
-        )
-        .with_lora_registry(replicated_registry.clone())
-        .pp("replicated");
-        let replicated_spec =
-            LoraLinearSpec::replicated(4, 3).with_output_runtime_to_canonical(vec![2, 0, 1])?;
-        ReplicatedLayer::new_with_lora_spec(replicated_spec.clone(), &None, false, replicated_vb)?;
-        assert_eq!(replicated_registry.sites()[0].spec(), &replicated_spec);
-
-        let comm = std::sync::Arc::new(Comm::from_device(Id::new(), &Device::Cpu, 0, 1)?);
-        let row_registry = std::sync::Arc::new(LoraLayerRegistry::new());
-        let row_vb = ShardedSafeTensors::wrap(
-            HashMap::from([(
-                "row.weight".to_string(),
-                Tensor::zeros((3, 4), DType::F32, &Device::Cpu)?,
-            )]),
-            DType::F32,
-            Device::Cpu,
-        )
-        .with_lora_registry(row_registry.clone())
-        .pp("row");
-        let row_spec = LoraLinearSpec::row(
-            4,
-            3,
-            Shard::Simple {
-                dim: 1,
-                rank: 0,
-                world_size: 1,
-            },
-        )
-        .with_input_runtime_to_canonical(vec![0, 2, 1, 3])?;
-        RowParallelLayer::new_with_lora_spec(row_spec.clone(), &None, false, &comm, row_vb)?;
-        assert_eq!(row_registry.sites()[0].spec(), &row_spec);
-        Ok(())
-    }
-
-    #[test]
-    fn spec_aware_layers_reject_wrong_parallelism() -> candle_core::Result<()> {
-        let vb =
-            ShardedSafeTensors::wrap(HashMap::<String, Tensor>::new(), DType::F32, Device::Cpu);
-        let row_spec = LoraLinearSpec::row(
-            4,
-            3,
-            Shard::Simple {
-                dim: 1,
-                rank: 0,
-                world_size: 1,
-            },
-        );
-        assert!(ReplicatedLayer::new_with_lora_spec(row_spec, &None, false, vb.clone()).is_err());
-
-        let comm = std::sync::Arc::new(Comm::from_device(Id::new(), &Device::Cpu, 0, 1)?);
-        assert!(RowParallelLayer::new_with_lora_spec(
-            LoraLinearSpec::replicated(4, 3),
-            &None,
-            false,
-            &comm,
-            vb,
-        )
-        .is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn tp_head_layout_accepts_partitioned_kv_heads() {
-        validate_tp_head_layout(48, 12, 3).unwrap();
-    }
-
-    #[test]
-    fn tp_head_layout_accepts_replicated_kv_heads() {
-        validate_tp_head_layout(32, 2, 4).unwrap();
-    }
-
-    #[test]
-    fn tp_head_layout_rejects_attention_head_remainder() {
-        let err = validate_tp_head_layout(40, 8, 6).unwrap_err();
-        assert!(err.to_string().contains("attention heads (40)"));
-    }
-
-    #[test]
-    fn tp_head_layout_rejects_partitioned_kv_remainder() {
-        let err = validate_tp_head_layout(30, 8, 3).unwrap_err();
-        assert!(err.to_string().contains("KV heads (8)"));
-    }
-
-    #[test]
-    fn tp_head_layout_rejects_replicated_kv_remainder() {
-        let err = validate_tp_head_layout(24, 2, 3).unwrap_err();
-        assert!(err.to_string().contains("Tensor parallel size (3)"));
-    }
-}
+#[path = "layers_tests.rs"]
+mod tests;

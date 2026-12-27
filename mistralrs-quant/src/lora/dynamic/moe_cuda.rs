@@ -2,7 +2,6 @@
 use candle_core::DType;
 use candle_core::Result;
 
-pub const ROUTED_LORA_BASE_SLOT: u32 = u32::MAX;
 pub const ROUTED_LORA_BLOCK_SIZE: usize = 16;
 pub const ROUTED_LORA_MAX_RANK: usize = 512;
 pub const ROUTED_LORA_WMMA_RANK_CAP: usize = 128;
@@ -468,23 +467,7 @@ mod cuda {
                         .unwrap_or(0)
                 })
                 .collect();
-            use candle_core::cuda::cudarc::driver::{result, sys};
-            let cu_device = device.cuda_stream().context().cu_device();
-            let compute_major = unsafe {
-                result::device::get_attribute(
-                    cu_device,
-                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-                )
-            }
-            .unwrap_or(0);
-            let sm_count = unsafe {
-                result::device::get_attribute(
-                    cu_device,
-                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-                )
-            }
-            .unwrap_or(1)
-            .max(1) as usize;
+            let info = crate::cuda_device::cuda_device_info(device);
             let mut table = unsafe { device.alloc::<RoutedLoraAdapterWeight>(descriptors.len())? };
             device.memcpy_htod(descriptors, &mut table)?;
             Ok(Self {
@@ -495,8 +478,8 @@ mod cuda {
                 max_rank,
                 max_rank_by_slice,
                 max_rank_stride_by_slice,
-                sm80_or_newer: compute_major >= 8,
-                sm_count,
+                sm80_or_newer: info.has_bf16_mma(),
+                sm_count: info.sms,
             })
         }
 
@@ -743,6 +726,8 @@ mod cuda {
         pub projection: RoutedLoraProjectionLayout,
         pub weight_slice_offset: usize,
         pub output_splits: Option<usize>,
+        /// Elements between consecutive output columns of a slice; 2 writes interleaved gate/up in place.
+        pub output_column_stride: usize,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -824,6 +809,16 @@ mod cuda {
         if output_splits == 0 || output_splits > u16::MAX as usize {
             candle_core::bail!("invalid routed LoRA direct output split count");
         }
+        let projection = launch.projection;
+        let row_extent = (projection.output_features() - 1)
+            .checked_mul(launch.output_column_stride)
+            .zip((projection.num_slices() - 1).checked_mul(projection.output_slice_stride()))
+            .and_then(|(columns, slices)| columns.checked_add(slices));
+        if launch.output_column_stride == 0
+            || row_extent.is_none_or(|extent| extent >= projection.output_row_stride())
+        {
+            candle_core::bail!("routed LoRA direct output columns overrun their row");
+        }
         let stream = weights.device.cuda_stream();
         let (weight_ptr, _weight_guard) = weights.descriptors.device_ptr(&stream);
         let descriptor_offset = launch
@@ -850,6 +845,7 @@ mod cuda {
             launch.projection.output_features() as i32,
             launch.projection.output_row_stride() as i32,
             launch.projection.output_slice_stride() as i32,
+            launch.output_column_stride as i32,
             launch.projection.max_rank() as i32,
             launch.projection.input_mode() as i32,
             output_splits as i32,
@@ -878,6 +874,7 @@ mod cuda {
                 args.18,
                 args.19,
                 args.20,
+                args.21,
             ),
             DType::F16 => moe_cuda_ffi::launch_routed_lora_direct_f16(
                 args.0 as *const half::f16,
@@ -901,6 +898,7 @@ mod cuda {
                 args.18,
                 args.19,
                 args.20,
+                args.21,
             ),
             DType::BF16 => moe_cuda_ffi::launch_routed_lora_direct_bf16(
                 args.0 as *const half::bf16,
@@ -924,6 +922,7 @@ mod cuda {
                 args.18,
                 args.19,
                 args.20,
+                args.21,
             ),
             dtype => candle_core::bail!("routed LoRA CUDA does not support {dtype:?}"),
         };
