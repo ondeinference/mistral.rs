@@ -37,7 +37,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 description = "Fast, flexible LLM inference."
 homepage = "https://github.com/EricLBuehler/mistral.rs"
@@ -154,7 +154,8 @@ strum = { version = "0.27.2", features = ["derive"] }
 derive_more = { version = "2.1.1", default-features = false, features = ["from"] }
 akin = "0.4.0"
 variantly = "0.4.0"
-sysinfo = "0.36.1"
+# Without the default features: on iOS and the like, "gpu" needs IOKit, which apps do not link.
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
 csv = "1.4.0"
 bytemuck_derive = "1.10.2"
 uuid = "1.19.0"
@@ -214,19 +215,19 @@ nix = { version = "0.31.3", default-features = false }
 itoa = "1.0.18"
 cutile = "=0.3.1"
 
-mistralrs-core = { path = "mistralrs-core", version = "0.10.0", package = "onde-mistralrs-core" }
-mistralrs-paged-attn = { path = "mistralrs-paged-attn", version = "0.10.0", package = "onde-mistralrs-paged-attn" }
-mistralrs-metal-compile = { path = "mistralrs-metal-compile", version = "0.10.0", package = "onde-mistralrs-metal-compile" }
-mistralrs-flash-attn = { path = "mistralrs-flash-attn", version = "0.10.0", package = "onde-mistralrs-flash-attn" }
-mistralrs-quant = { path = "mistralrs-quant", version = "0.10.0", package = "onde-mistralrs-quant" }
-mistralrs-vision = { path = "mistralrs-vision", version = "0.10.0", package = "onde-mistralrs-vision" }
-mistralrs-server-core = { path = "mistralrs-server-core", version = "0.10.0" }
-mistralrs = { path = "mistralrs", version = "0.10.0", package = "onde-mistralrs" }
-mistralrs-audio = { path = "mistralrs-audio", version = "0.10.0", package = "onde-mistralrs-audio" }
-mistralrs-mcp = { path = "mistralrs-mcp", version = "0.10.0", package = "onde-mistralrs-mcp" }
-mistralrs-macros = { path = "mistralrs-macros", version = "0.10.0", package = "onde-mistralrs-macros" }
-mistralrs-code-exec = { path = "mistralrs-code-exec", version = "0.10.0", package = "onde-mistralrs-code-exec" }
-mistralrs-sandbox = { path = "mistralrs-sandbox", version = "0.10.0", package = "onde-mistralrs-sandbox" }
+mistralrs-core = { path = "mistralrs-core", version = "0.10.1", package = "onde-mistralrs-core" }
+mistralrs-paged-attn = { path = "mistralrs-paged-attn", version = "0.10.1", package = "onde-mistralrs-paged-attn" }
+mistralrs-metal-compile = { path = "mistralrs-metal-compile", version = "0.10.1", package = "onde-mistralrs-metal-compile" }
+mistralrs-flash-attn = { path = "mistralrs-flash-attn", version = "0.10.1", package = "onde-mistralrs-flash-attn" }
+mistralrs-quant = { path = "mistralrs-quant", version = "0.10.1", package = "onde-mistralrs-quant" }
+mistralrs-vision = { path = "mistralrs-vision", version = "0.10.1", package = "onde-mistralrs-vision" }
+mistralrs-server-core = { path = "mistralrs-server-core", version = "0.10.1" }
+mistralrs = { path = "mistralrs", version = "0.10.1", package = "onde-mistralrs" }
+mistralrs-audio = { path = "mistralrs-audio", version = "0.10.1", package = "onde-mistralrs-audio" }
+mistralrs-mcp = { path = "mistralrs-mcp", version = "0.10.1", package = "onde-mistralrs-mcp" }
+mistralrs-macros = { path = "mistralrs-macros", version = "0.10.1", package = "onde-mistralrs-macros" }
+mistralrs-code-exec = { path = "mistralrs-code-exec", version = "0.10.1", package = "onde-mistralrs-code-exec" }
+mistralrs-sandbox = { path = "mistralrs-sandbox", version = "0.10.1", package = "onde-mistralrs-sandbox" }
 
 # Use forked sysctl with watchOS (target_os = "watchos") support until upstream merges it.
 # Upstream PR: https://github.com/johalun/sysctl-rs/pull/XXX

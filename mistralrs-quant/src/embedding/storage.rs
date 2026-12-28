@@ -1007,7 +1007,7 @@ fn available_memory(device: &Device) -> Result<usize> {
                 .map_err(candle_core::Error::wrap);
         }
     }
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().map_err(candle_core::Error::wrap)?;
     system.refresh_memory();
     usize::try_from(system.available_memory()).map_err(candle_core::Error::wrap)
 }

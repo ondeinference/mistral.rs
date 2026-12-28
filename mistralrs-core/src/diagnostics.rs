@@ -133,17 +133,19 @@ fn build_info() -> BuildInfo {
     }
 }
 
-fn collect_devices(sys: &System) -> Vec<DeviceInfo> {
+fn collect_devices(sys: Option<&System>) -> Vec<DeviceInfo> {
     let mut devices = Vec::new();
 
     // CPU device
-    let cpu_brand = sys.cpus().first().map(|c| c.brand().to_string());
+    let cpu_brand = sys
+        .and_then(|sys| sys.cpus().first())
+        .map(|c| c.brand().to_string());
     devices.push(DeviceInfo {
         kind: "cpu".to_string(),
         ordinal: None,
         name: cpu_brand,
-        total_memory_bytes: Some(sys.total_memory()),
-        available_memory_bytes: Some(sys.available_memory()),
+        total_memory_bytes: sys.map(System::total_memory),
+        available_memory_bytes: sys.map(System::available_memory),
         compute_capability: None,
         flash_attn_compatible: None,
         flash_attn_v3_compatible: None,
@@ -264,15 +266,17 @@ fn detect_cpu_extensions() -> (bool, bool, bool, bool) {
 }
 
 pub fn collect_system_info() -> SystemInfo {
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let sys = System::new_all().ok();
 
     let (avx, avx2, avx512, fma) = detect_cpu_extensions();
 
     let cpu = CpuInfo {
-        brand: sys.cpus().first().map(|c| c.brand().to_string()),
-        logical_cores: sys.cpus().len(),
-        physical_cores: System::physical_core_count(),
+        brand: sys
+            .as_ref()
+            .and_then(|sys| sys.cpus().first())
+            .map(|c| c.brand().to_string()),
+        logical_cores: sys.as_ref().map_or(0, |sys| sys.cpus().len()),
+        physical_cores: System::physical_core_count().ok(),
         avx,
         avx2,
         avx512,
@@ -280,18 +284,18 @@ pub fn collect_system_info() -> SystemInfo {
     };
 
     let memory = MemoryInfo {
-        total_bytes: sys.total_memory(),
-        available_bytes: sys.available_memory(),
+        total_bytes: sys.as_ref().map_or(0, System::total_memory),
+        available_bytes: sys.as_ref().map_or(0, System::available_memory),
     };
 
     let hf_cache_path = resolve_hf_cache(None).to_string_lossy().to_string();
 
     SystemInfo {
-        os: System::name(),
-        kernel: System::kernel_version(),
+        os: System::name().ok(),
+        kernel: System::kernel_version().ok(),
         cpu,
         memory,
-        devices: collect_devices(&sys),
+        devices: collect_devices(sys.as_ref()),
         build: build_info(),
         hf_cache_path: Some(hf_cache_path),
     }
@@ -362,9 +366,9 @@ pub fn check_hf_gated_access() -> HfConnectivityInfo {
 }
 
 fn disk_usage_for(path: &Path) -> Option<(u64, u64)> {
-    let disks = Disks::new_with_refreshed_list();
+    let disks = Disks::new_with_refreshed_list().ok()?;
     let mut best: Option<(usize, u64, u64)> = None;
-    for disk in disks.list() {
+    for disk in &disks {
         let mount = disk.mount_point();
         if path.starts_with(mount) {
             let len = mount.as_os_str().len();

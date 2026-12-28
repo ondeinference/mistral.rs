@@ -444,9 +444,10 @@ fn finish_job(
 }
 
 fn default_host_budget() -> usize {
-    let mut sys = System::new();
-    sys.refresh_memory();
-    let available = usize::try_from(sys.available_memory()).unwrap_or(usize::MAX);
+    let available = System::new().map_or(0, |mut sys| {
+        sys.refresh_memory();
+        usize::try_from(sys.available_memory()).unwrap_or(usize::MAX)
+    });
     available
         .saturating_mul(HOST_BUDGET_NUMERATOR)
         .saturating_div(HOST_BUDGET_DENOMINATOR)
